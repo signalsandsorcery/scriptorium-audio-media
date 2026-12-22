@@ -1,6 +1,17 @@
-use std::time::Instant;
+use std::time::Duration;
 
 use scriptorium_flac::{FlacError, decode_stereo, encode_stereo};
+
+/// The time since the call, and nothing on `wasm32-unknown-unknown`, which has no clock (`Instant::now` panics there).
+fn stopwatch() -> impl Fn() -> Option<Duration> {
+    #[cfg(target_family = "wasm")]
+    return || None;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let start = std::time::Instant::now();
+        move || Some(start.elapsed())
+    }
+}
 
 fn seed_stream() -> Vec<u8> {
     let sr = 48_000u32;
@@ -31,9 +42,9 @@ fn crafted_36bit_max_total_samples_no_oom_fast() {
     crafted[18..26].copy_from_slice(&packed.to_be_bytes());
     crafted[42] = 0xFF; // tiny invalid body
 
-    let t0 = Instant::now();
+    let took = stopwatch();
     let err = decode_stereo(&crafted).unwrap_err();
-    let elapsed = t0.elapsed();
+    let elapsed = took();
     assert!(
         matches!(
             err,
@@ -42,7 +53,7 @@ fn crafted_36bit_max_total_samples_no_oom_fast() {
         "unexpected error for crafted stream: {err:?}"
     );
     assert!(
-        elapsed.as_millis() < 50,
+        elapsed.is_none_or(|t| t.as_millis() < 50),
         "expected immediate rejection, took {elapsed:?}"
     );
 
@@ -50,7 +61,7 @@ fn crafted_36bit_max_total_samples_no_oom_fast() {
     // Must NOT attempt a 515 GiB allocation; output stays bounded to the actual 512 stereo samples.
     let mut spoofed = seed_stream();
     spoofed[18..26].copy_from_slice(&packed.to_be_bytes());
-    let t1 = Instant::now();
+    let took = stopwatch();
     match decode_stereo(&spoofed) {
         Ok((_info, out)) => {
             assert_eq!(
@@ -64,7 +75,7 @@ fn crafted_36bit_max_total_samples_no_oom_fast() {
         }
     }
     assert!(
-        t1.elapsed().as_millis() < 50,
+        took().is_none_or(|t| t.as_millis() < 50),
         "spoofed stream took too long"
     );
 }
@@ -80,7 +91,7 @@ fn seeded_fuzz_5000_zero_panics_zero_ooms() {
         seed
     };
 
-    let t0 = Instant::now();
+    let took = stopwatch();
     let mut errs = 0usize;
     let mut oks = 0usize;
     for i in 0..5_000usize {
@@ -129,13 +140,13 @@ fn seeded_fuzz_5000_zero_panics_zero_ooms() {
             }
         }
     }
-    let elapsed = t0.elapsed();
+    let elapsed = took();
     assert!(
         errs > 4_000,
         "expected most of 5000 mutated streams rejected, got errs={errs} oks={oks}"
     );
     assert!(
-        elapsed.as_secs() < 15,
+        elapsed.is_none_or(|t| t.as_secs() < 15),
         "5000-case fuzz exceeded bounded runtime: {elapsed:?}"
     );
 }
