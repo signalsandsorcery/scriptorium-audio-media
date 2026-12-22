@@ -200,11 +200,8 @@ impl<S: ChunkStore> BlockCache<S> {
 
     /// Drains up to `max_requests` coalesced remote [`RangeRequest`]s ordered by priority.
     pub fn drain_coalesced_requests(&mut self, max_requests: usize) -> Vec<RangeRequest> {
-        let mut by_priority: Vec<(FetchPriority, ChunkKey)> = self
-            .pending_fetches
-            .iter()
-            .map(|(&k, &p)| (p, k))
-            .collect();
+        let mut by_priority: Vec<(FetchPriority, ChunkKey)> =
+            self.pending_fetches.iter().map(|(&k, &p)| (p, k)).collect();
         by_priority.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut out = Vec::new();
@@ -364,8 +361,8 @@ mod tests {
 
     #[test]
     fn stream_8_stem_qoa_through_block_cache_l1_l2_and_decode() {
-        use std::time::Instant;
         use scriptorium_codec::qoa::{decode_qoa, encode_qoa};
+        use std::time::Instant;
 
         let rate = 48_000u32;
         let frames = 20_480usize; // 4 QOA frames

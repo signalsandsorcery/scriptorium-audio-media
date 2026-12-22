@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+publish = false
 description = "Plays long audio files from disk or network without waiting on the audio thread"
 
 [features]

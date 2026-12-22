@@ -105,11 +105,8 @@ impl Lms {
     fn update(&mut self, sample: i32, residual: i32) {
         let delta = residual >> 4;
         for i in 0..QOA_LMS_LEN {
-            self.weights[i] = self.weights[i].wrapping_add(if self.history[i] < 0 {
-                -delta
-            } else {
-                delta
-            });
+            self.weights[i] =
+                self.weights[i].wrapping_add(if self.history[i] < 0 { -delta } else { delta });
         }
         for i in 0..(QOA_LMS_LEN - 1) {
             self.history[i] = self.history[i + 1];
@@ -181,9 +178,8 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
     }
 
     let num_frames = total_samples.div_ceil(QOA_FRAME_LEN);
-    let mut out = Vec::with_capacity(
-        8 + num_frames * (8 + num_ch * (16 + QOA_SLICES_PER_FRAME * 8)),
-    );
+    let mut out =
+        Vec::with_capacity(8 + num_frames * (8 + num_ch * (16 + QOA_SLICES_PER_FRAME * 8)));
     out.extend_from_slice(&QOA_MAGIC);
     out.extend_from_slice(&(total_samples as u32).to_be_bytes());
 
@@ -227,7 +223,8 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
                     let mut cur_rank = 0u64;
 
                     for i in 0..slice_len {
-                        let raw = (ch_buf[slice_start + i].clamp(-1.0, 1.0) * 32767.0).round() as i32;
+                        let raw =
+                            (ch_buf[slice_start + i].clamp(-1.0, 1.0) * 32767.0).round() as i32;
                         let pred = cur_lms.predict();
                         let residual = raw - pred;
                         let scaled = div_round(residual, sf_idx);
@@ -466,13 +463,22 @@ mod tests {
         let encoded = encode_qoa(&[&ch0, &ch1], rate).unwrap();
         let decoded = decode_qoa(&encoded).unwrap();
         assert_eq!(decoded.frames, total_len);
-        assert!(decoded.channels[0].iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
-        assert!(decoded.channels[1].iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
+        assert!(
+            decoded.channels[0]
+                .iter()
+                .all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0)
+        );
+        assert!(
+            decoded.channels[1]
+                .iter()
+                .all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0)
+        );
 
         // Seek to final partial frame (frame 3)
         let partial_off = frame_byte_offset(2, (QOA_FRAME_LEN * 3) as u32).unwrap();
         assert_eq!(encoded[partial_off], 2);
-        let partial_samples = u16::from_be_bytes([encoded[partial_off + 4], encoded[partial_off + 5]]);
+        let partial_samples =
+            u16::from_be_bytes([encoded[partial_off + 4], encoded[partial_off + 5]]);
         assert_eq!(partial_samples, 500);
     }
 }
