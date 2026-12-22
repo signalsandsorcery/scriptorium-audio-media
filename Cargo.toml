@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/scriptorium-codec", "crates/scriptorium-store", "crates/scriptorium-stream", "crates/scriptorium-record", "crates/scriptorium-cache"]
+members = ["crates/scriptorium-codec", "crates/scriptorium-store", "crates/scriptorium-stream", "crates/scriptorium-record", "crates/scriptorium-cache", "crates/scriptorium-flac"]
 exclude = ["tools/stream-twin"]
 
 [workspace.package]

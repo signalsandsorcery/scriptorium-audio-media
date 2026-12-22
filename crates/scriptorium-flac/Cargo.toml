@@ -1,0 +1,13 @@
+[package]
+name = "scriptorium-flac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Clean-room MIT 16/24-bit stereo FLAC encoder and frame-indexed decoder (zero deps, zero unsafe)"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
