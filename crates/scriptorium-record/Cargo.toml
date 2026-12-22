@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+publish = false
 description = "A crash-safe audio recorder: what you played is on the disk."
 
 [features]
