@@ -200,11 +200,8 @@ impl<S: ChunkStore> BlockCache<S> {
 
     /// Drains up to `max_requests` coalesced remote [`RangeRequest`]s ordered by priority.
     pub fn drain_coalesced_requests(&mut self, max_requests: usize) -> Vec<RangeRequest> {
-        let mut by_priority: Vec<(FetchPriority, ChunkKey)> = self
-            .pending_fetches
-            .iter()
-            .map(|(&k, &p)| (p, k))
-            .collect();
+        let mut by_priority: Vec<(FetchPriority, ChunkKey)> =
+            self.pending_fetches.iter().map(|(&k, &p)| (p, k)).collect();
         by_priority.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut out = Vec::new();
@@ -364,7 +361,6 @@ mod tests {
 
     #[test]
     fn stream_8_stem_qoa_through_block_cache_l1_l2_and_decode() {
-        use std::time::Instant;
         use scriptorium_codec::qoa::{decode_qoa, encode_qoa};
 
         let rate = 48_000u32;
@@ -386,7 +382,6 @@ mod tests {
         let res = ResourceId(77);
 
         // 1. Cold stream pass: miss -> coalesced RangeRequest -> ingest -> decode
-        let t_cold = Instant::now();
         let mut store = MemoryChunkStore::default();
         let mut cache = BlockCache::new(chunk_bytes, 256 * 1024, store).unwrap();
         for idx in 0..num_chunks {
@@ -423,7 +418,6 @@ mod tests {
         assert_eq!(cache.stats().misses, u64::from(num_chunks));
 
         // 2. Warm L1 read + QOA decode
-        let t_l1 = Instant::now();
         let mut assembled_l1 = Vec::with_capacity(encoded.len());
         for idx in 0..num_chunks {
             let slice = cache
@@ -439,8 +433,6 @@ mod tests {
             assembled_l1.extend_from_slice(slice);
         }
         let decoded_l1 = decode_qoa(&assembled_l1).unwrap();
-        let _l1_elapsed = t_l1.elapsed();
-        let _cold_elapsed = t_cold.elapsed();
         assert_eq!(cache.stats().l1_hits, u64::from(num_chunks));
         assert_eq!(decoded_l1.frames, frames);
 
