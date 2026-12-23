@@ -119,6 +119,8 @@ pub struct BlockCache<S: ChunkStore> {
     lru: VecDeque<ChunkKey>,
     pinned_heads: BTreeSet<ChunkKey>,
     pending_fetches: BTreeMap<ChunkKey, FetchPriority>,
+    /// Handed out by `drain_coalesced_requests` and not yet answered.
+    in_flight: BTreeSet<ChunkKey>,
     store: S,
     stats: CacheStats,
 }
@@ -137,6 +139,7 @@ impl<S: ChunkStore> BlockCache<S> {
             lru: VecDeque::new(),
             pinned_heads: BTreeSet::new(),
             pending_fetches: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
             store,
             stats: CacheStats::default(),
         })
@@ -167,7 +170,8 @@ impl<S: ChunkStore> BlockCache<S> {
 
     /// Attempts to read a chunk from L1 RAM or L2 persistent store.
     ///
-    /// On a miss, queues a remote fetch at `priority` and returns `Ok(None)`.
+    /// On a miss, queues a remote fetch at `priority` and returns `Ok(None)`. A chunk whose fetch is under way is not
+    /// queued again; see [`BlockCache::fetch_failed`].
     pub fn get_or_queue(
         &mut self,
         key: ChunkKey,
@@ -191,14 +195,32 @@ impl<S: ChunkStore> BlockCache<S> {
     }
 
     /// Stores a freshly fetched chunk into both L1 RAM and L2 persistent store.
+    ///
+    /// When the persistent store refuses it (a full disk), the error is returned and the chunk is still in RAM, so it
+    /// can be played.
     pub fn ingest_chunk(&mut self, key: ChunkKey, data: Vec<u8>) -> Result<(), CacheError> {
         self.pending_fetches.remove(&key);
-        self.store.put_chunk(key, &data)?;
+        self.in_flight.remove(&key);
+        let stored = self.store.put_chunk(key, &data);
         self.insert_l1(key, data);
-        Ok(())
+        stored
     }
 
-    /// Drains up to `max_requests` coalesced remote [`RangeRequest`]s ordered by priority.
+    /// Says that `request` brought nothing (or only a part): its chunks that have not arrived may be queued again by the
+    /// next [`BlockCache::get_or_queue`]. Without this call a failed fetch is never asked for again.
+    pub fn fetch_failed(&mut self, request: &RangeRequest) {
+        let chunk = self.chunk_bytes as u64;
+        let first = request.offset / chunk;
+        let last = (request.offset + request.len as u64).div_ceil(chunk);
+        self.in_flight.retain(|k| {
+            k.resource != request.resource || !(first..last).contains(&u64::from(k.chunk_index))
+        });
+    }
+
+    /// Drains up to `max_requests` coalesced remote [`RangeRequest`]s ordered by priority. Each is handed out once: answer
+    /// it with [`BlockCache::ingest_chunk`] for every chunk, or with [`BlockCache::fetch_failed`].
+    ///
+    /// The cache doesn't know how long a resource is, so the range of its last chunk can reach past the end.
     pub fn drain_coalesced_requests(&mut self, max_requests: usize) -> Vec<RangeRequest> {
         let mut by_priority: Vec<(FetchPriority, ChunkKey)> =
             self.pending_fetches.iter().map(|(&k, &p)| (p, k)).collect();
@@ -227,12 +249,19 @@ impl<S: ChunkStore> BlockCache<S> {
                 len: count * self.chunk_bytes,
                 priority: prio,
             });
+            for (_, key) in &by_priority[i..j] {
+                self.pending_fetches.remove(key);
+                self.in_flight.insert(*key);
+            }
             i = j;
         }
         out
     }
 
     fn queue_fetch(&mut self, key: ChunkKey, priority: FetchPriority) {
+        if self.in_flight.contains(&key) {
+            return;
+        }
         self.pending_fetches
             .entry(key)
             .and_modify(|existing| {
@@ -457,5 +486,208 @@ mod tests {
         assert_eq!(cache_l2.stats().l2_hits, u64::from(num_chunks));
         assert_eq!(cache_l2.stats().misses, 0);
         assert_eq!(decoded_l2.channels, decoded_l1.channels);
+    }
+
+    const fn key(resource: u64, chunk_index: u32) -> ChunkKey {
+        ChunkKey {
+            resource: ResourceId(resource),
+            chunk_index,
+        }
+    }
+
+    fn small(max_l1_chunks: usize) -> BlockCache<MemoryChunkStore> {
+        BlockCache::new(4, max_l1_chunks * 4, MemoryChunkStore::default()).expect("a cache")
+    }
+
+    fn miss<S: ChunkStore>(c: &mut BlockCache<S>, k: ChunkKey, p: FetchPriority) {
+        assert_eq!(c.get_or_queue(k, p), Ok(None), "{k:?}");
+    }
+
+    #[test]
+    fn a_request_is_handed_out_once_until_it_fails_or_arrives() {
+        let mut c = small(8);
+        for i in 0..3 {
+            miss(&mut c, key(1, i), FetchPriority::Lookahead);
+        }
+        let first = c.drain_coalesced_requests(8);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].offset, first[0].len), (0, 12));
+        // The player asks again while the bytes are on their way.
+        miss(&mut c, key(1, 1), FetchPriority::Critical);
+        assert_eq!(c.drain_coalesced_requests(8), vec![], "already under way");
+        // One chunk arrives, then the connection drops.
+        c.ingest_chunk(key(1, 0), vec![1; 4]).expect("stored");
+        c.fetch_failed(&first[0]);
+        assert_eq!(c.drain_coalesced_requests(8), vec![], "nobody asked yet");
+        miss(&mut c, key(1, 1), FetchPriority::Critical);
+        miss(&mut c, key(1, 2), FetchPriority::Critical);
+        let again = c.drain_coalesced_requests(8);
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].offset, again[0].len), (4, 8));
+    }
+
+    #[test]
+    fn a_failure_frees_its_own_range_only() {
+        let mut c = small(8);
+        for k in [key(1, 0), key(1, 5), key(2, 0)] {
+            miss(&mut c, k, FetchPriority::Lookahead);
+        }
+        let all = c.drain_coalesced_requests(8);
+        assert_eq!(all.len(), 3);
+        c.fetch_failed(&all[0]);
+        for k in [key(1, 0), key(1, 5), key(2, 0)] {
+            miss(&mut c, k, FetchPriority::Lookahead);
+        }
+        assert_eq!(c.drain_coalesced_requests(8), vec![all[0]]);
+    }
+
+    #[test]
+    fn a_failure_leaves_the_neighbour_that_another_request_brings() {
+        let mut c = small(8);
+        miss(&mut c, key(1, 0), FetchPriority::Critical);
+        miss(&mut c, key(1, 1), FetchPriority::Lookahead);
+        let both = c.drain_coalesced_requests(8);
+        assert_eq!(both.len(), 2);
+        c.fetch_failed(&both[0]);
+        miss(&mut c, key(1, 1), FetchPriority::Critical);
+        assert_eq!(c.drain_coalesced_requests(8), vec![], "still on its way");
+    }
+
+    #[test]
+    fn a_chunk_that_left_ram_and_was_never_stored_is_asked_for_again() {
+        let mut c = BlockCache::new(4, 4, Full).expect("a cache");
+        miss(&mut c, key(1, 0), FetchPriority::Critical);
+        let first = c.drain_coalesced_requests(8);
+        for i in 0..2 {
+            c.ingest_chunk(key(1, i), vec![5; 4])
+                .expect_err("the disk is full");
+        }
+        miss(&mut c, key(1, 0), FetchPriority::Critical);
+        assert_eq!(c.drain_coalesced_requests(8), first);
+    }
+
+    #[test]
+    fn what_plays_now_comes_first_and_the_rest_waits_for_the_next_call() {
+        let mut c = small(8);
+        miss(&mut c, key(1, 0), FetchPriority::HotHead);
+        miss(&mut c, key(2, 0), FetchPriority::Lookahead);
+        miss(&mut c, key(3, 0), FetchPriority::Lookahead);
+        // A chunk wanted twice keeps its more urgent priority, in either order.
+        miss(&mut c, key(3, 0), FetchPriority::Critical);
+        miss(&mut c, key(3, 0), FetchPriority::HotHead);
+        let order = |r: Vec<RangeRequest>| r.iter().map(|r| r.resource.0).collect::<Vec<_>>();
+        assert_eq!(order(c.drain_coalesced_requests(0)), vec![]);
+        assert_eq!(order(c.drain_coalesced_requests(2)), vec![3, 2]);
+        assert_eq!(order(c.drain_coalesced_requests(2)), vec![1]);
+    }
+
+    #[test]
+    fn neighbours_join_only_within_one_resource_and_one_priority() {
+        let mut c = small(8);
+        miss(&mut c, key(1, 0), FetchPriority::Critical);
+        miss(&mut c, key(1, 1), FetchPriority::Lookahead);
+        miss(&mut c, key(1, 3), FetchPriority::Lookahead);
+        miss(&mut c, key(2, 4), FetchPriority::Lookahead);
+        miss(&mut c, key(9, u32::MAX), FetchPriority::HotHead);
+        miss(&mut c, key(10, 0), FetchPriority::HotHead);
+        let got: Vec<_> = c
+            .drain_coalesced_requests(8)
+            .iter()
+            .map(|r| (r.resource.0, r.offset, r.len))
+            .collect();
+        let end = u64::from(u32::MAX) * 4;
+        assert_eq!(
+            got,
+            [
+                (1, 0, 4),
+                (1, 4, 4),
+                (1, 12, 4),
+                (2, 16, 4),
+                (9, end, 4),
+                (10, 0, 4)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_least_lately_used_chunk_leaves_ram_first_and_comes_back_from_the_store() {
+        let mut c = small(2);
+        c.ingest_chunk(key(1, 0), vec![0; 4]).expect("stored");
+        c.ingest_chunk(key(1, 1), vec![1; 4]).expect("stored");
+        // Read 0, so 1 is the older one.
+        assert!(
+            c.get_or_queue(key(1, 0), FetchPriority::Critical)
+                .expect("read")
+                .is_some()
+        );
+        c.ingest_chunk(key(1, 2), vec![2; 4]).expect("stored");
+        assert_eq!((c.l1_used_bytes, c.stats().l1_evictions), (8, 1));
+        assert!(c.l1.contains_key(&key(1, 0)) && !c.l1.contains_key(&key(1, 1)));
+        let back = c
+            .get_or_queue(key(1, 1), FetchPriority::Critical)
+            .expect("read");
+        assert_eq!(back, Some(&[1u8; 4][..]));
+        assert_eq!((c.stats().l2_hits, c.stats().misses), (1, 0));
+        assert_eq!(c.drain_coalesced_requests(8), vec![], "nothing to download");
+    }
+
+    #[test]
+    fn a_chunk_ingested_twice_is_counted_once() {
+        let mut c = small(4);
+        c.ingest_chunk(key(1, 0), vec![1; 4]).expect("stored");
+        c.ingest_chunk(key(1, 0), vec![2; 3]).expect("stored");
+        assert_eq!((c.l1_used_bytes, c.lru.len()), (3, 1));
+        let now = c
+            .get_or_queue(key(1, 0), FetchPriority::Critical)
+            .expect("read");
+        assert_eq!(now, Some(&[2u8; 3][..]));
+    }
+
+    #[test]
+    fn heads_no_longer_pinned_may_leave() {
+        let mut c = small(1);
+        c.set_pinned_heads(&[ResourceId(1)], 1);
+        c.ingest_chunk(key(1, 0), vec![1; 4]).expect("stored");
+        c.ingest_chunk(key(2, 0), vec![2; 4]).expect("stored");
+        assert!(c.l1.contains_key(&key(1, 0)), "pinned");
+        c.set_pinned_heads(&[ResourceId(2)], 1);
+        c.ingest_chunk(key(3, 0), vec![3; 4]).expect("stored");
+        assert!(!c.l1.contains_key(&key(1, 0)), "no longer pinned");
+        assert!(c.l1.contains_key(&key(2, 0)), "pinned now");
+    }
+
+    #[test]
+    fn no_chunk_size_is_refused_in_words() {
+        let refused = BlockCache::new(0, 8, MemoryChunkStore::default()).err();
+        assert_eq!(refused, Some(CacheError::InvalidChunkSize));
+        assert_eq!(
+            CacheError::InvalidChunkSize.to_string(),
+            "chunk_bytes must be > 0"
+        );
+    }
+
+    /// A store on a full disk.
+    struct Full;
+
+    impl ChunkStore for Full {
+        fn get_chunk(&mut self, _: ChunkKey) -> Result<Option<Vec<u8>>, CacheError> {
+            Ok(None)
+        }
+        fn put_chunk(&mut self, _: ChunkKey, _: &[u8]) -> Result<(), CacheError> {
+            Err(CacheError::Backend("disk full".to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_said_and_the_sound_still_plays_from_ram() {
+        let mut c = BlockCache::new(4, 16, Full).expect("a cache");
+        let refused = c
+            .ingest_chunk(key(1, 0), vec![5; 4])
+            .expect_err("the disk is full");
+        assert_eq!(refused.to_string(), "cache backend error: disk full");
+        let played = c
+            .get_or_queue(key(1, 0), FetchPriority::Critical)
+            .expect("read");
+        assert_eq!(played, Some(&[5u8; 4][..]));
     }
 }

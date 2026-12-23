@@ -2,6 +2,16 @@
 
 Scriptorium is pre-1.0: a minor release may change the public API. Each such change is listed here.
 
+## Unreleased
+
+### Changed
+
+- `scriptorium-cache`: `drain_coalesced_requests` hands each request out once. Before, every call returned the same ranges
+  until their chunks arrived, so a player that called it once per tick downloaded the same bytes many times. A caller
+  whose fetch fails now says so with the new `BlockCache::fetch_failed`, or the chunks are not asked for again.
+- `scriptorium-cache`: `ingest_chunk` keeps the chunk in RAM when the persistent store refuses it (a full disk). The error is
+  still returned.
+
 ## 0.3.0
 
 ### Added
