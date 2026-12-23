@@ -4,6 +4,11 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ## Unreleased
 
+### Added
+
+- `examples/record-device`: a program that records an input device through Aethergate, with lost input as silence in its
+  place.
+
 ### Changed
 
 - `scriptorium-cache`: `drain_coalesced_requests` hands each request out once. Before, every call returned the same ranges

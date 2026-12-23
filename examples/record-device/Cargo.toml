@@ -1,0 +1,22 @@
+# An app, not a crate of the workspace: the recorder itself never depends on an audio device.
+#
+#   cargo run --release --manifest-path examples/record-device/Cargo.toml -- take 10
+[package]
+name = "record-device"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+scriptorium-record = { path = "../../crates/scriptorium-record" }
+aethergate = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform.git", rev = "6485fe991eea0f03e3707276c02313ad39444a27" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+aethergate-coreaudio = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform.git", rev = "6485fe991eea0f03e3707276c02313ad39444a27" }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+aethergate-cpal = { git = "https://github.com/signalsandsorcery/aethergate-audio-platform.git", rev = "6485fe991eea0f03e3707276c02313ad39444a27" }

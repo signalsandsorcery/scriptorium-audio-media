@@ -207,6 +207,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**From a device:** [`examples/record-device`](examples/record-device/src/main.rs) is a small program that records an input
+device through [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/). What the device lost becomes
+silence of the same length, and a device that disappears leaves a finished take.
+
+```sh
+cargo run --release --manifest-path examples/record-device/Cargo.toml -- take 10   # ten seconds into take.wav
+```
+
 - **A crash or a power cut** loses at most about a second, while the disk keeps up. The unfinished file plays as it is, and
   `recover` finishes it the next time the app starts.
 - **A full disk** stops the take by itself and leaves a good file. You are told how much was recorded.
@@ -256,10 +264,6 @@ In a stream, reading takes 0.8 ns per stereo frame. Feeding 100 stereo 24-bit st
 the system's cache.
 
 In the sample store, cloning and dropping a handle takes 12 ns, and getting a stored sound and dropping it 50 to 110 ns.
-
-## Planned
-
-Recording input from a device directly, with Aethergate.
 
 ## The Signals & Sorcery components
 
