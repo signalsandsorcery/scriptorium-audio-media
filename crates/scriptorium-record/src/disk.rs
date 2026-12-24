@@ -167,6 +167,8 @@ mod place {
     pub(super) fn read_at(file: &File, offset: u64, out: &mut [u8]) -> io::Result<usize> {
         match file.seek_read(out, offset) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(0),
+            // Another program can lock a part of a file that it let us open.
+            Err(e) if is_in_use(&e) => Err(io::Error::new(ErrorKind::WouldBlock, e)),
             other => other,
         }
     }

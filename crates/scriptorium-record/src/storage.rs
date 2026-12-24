@@ -59,7 +59,8 @@ pub trait StorageFile {
     /// May write less than asked, like `Write::write`.
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<usize>;
 
-    /// May read less than asked; zero means the end.
+    /// May read less than asked; zero means the end. Fails with `WouldBlock`
+    /// if someone else holds that part of the file for now.
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<usize>;
 
     /// The file's length in bytes.

@@ -229,12 +229,30 @@ fn recover_one<S: Storage>(storage: &S, folder: &Path, id: &Id, confirmed: bool)
         Err(ClaimError::Io(error)) => return Some(Found::Failed { path, error }),
     };
     let log = match storage.claim(&folder.join(id.log()), confirmed) {
-        Ok(file) => Log::read(file, id.take).ok(),
+        Ok(file) => match Log::read(file, id.take) {
+            Ok(log) => Some(log),
+            // Without its log a take would be finished for good, and its gaps
+            // forgotten. So a log that cannot be read just now is waited for.
+            Err(error) if is_held(&error) => return Some(Found::InUse(path)),
+            Err(_) => None,
+        },
         Err(ClaimError::InUse) => return Some(Found::InUse(path)),
         Err(_) => None,
     };
-    finish_one(storage, folder, id, sound, log)
-        .unwrap_or_else(|error| Some(Found::Failed { path, error }))
+    finish_one(storage, folder, id, sound, log).unwrap_or_else(|error| Some(failed(path, error)))
+}
+
+/// Whether someone else holds the file, or a part of it, for now.
+fn is_held(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::WouldBlock
+}
+
+fn failed(path: PathBuf, error: io::Error) -> Found {
+    if is_held(&error) {
+        Found::InUse(path)
+    } else {
+        Found::Failed { path, error }
+    }
 }
 
 fn finish_one<S: Storage>(
@@ -319,7 +337,7 @@ fn read_lone_log<S: Storage>(storage: &S, folder: &Path, id: &Id) -> Option<Foun
     };
     let old = match Log::read(file, id.take) {
         Ok(old) => old,
-        Err(error) => return Some(Found::Failed { path, error }),
+        Err(error) => return Some(failed(path, error)),
     };
     if is_unused(&old) {
         return Some(Found::Empty(path));
