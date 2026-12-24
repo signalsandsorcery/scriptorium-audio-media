@@ -40,4 +40,4 @@ No file written by another program has been opened with it yet. Every file in it
 by chance, and by damaging good ones. Before you rely on it, try the files you care about.
 
 - **License:** MIT
-- **Status:** not on crates.io yet.
+- **Status:** new (0.3.0).
