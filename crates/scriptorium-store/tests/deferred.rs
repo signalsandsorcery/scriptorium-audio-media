@@ -2,10 +2,17 @@
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
 use scriptorium_store::{Sound, Storage, Store, collect_orphans};
+
+/// What a dropped store leaves behind is one list for the whole program, and every `collect` empties it. So the tests here run one
+/// after the other: side by side, one would free what another counts.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Counts its drops and notes the thread of the last one.
 #[derive(Clone, Default)]
@@ -62,6 +69,7 @@ fn sound(frames: usize, log: &Log) -> Sound {
 
 #[test]
 fn methods_never_free_only_collect_does() {
+    let _alone = alone();
     let store: Store<u32> = Store::with_deferred_free(Some(1_000));
     let log = Log::default();
     for key in 0..5 {
@@ -84,6 +92,7 @@ fn methods_never_free_only_collect_does() {
 #[test]
 #[cfg(not(target_family = "wasm"))] // needs threads
 fn memory_is_freed_on_the_collecting_thread() {
+    let _alone = alone();
     let store = Arc::new(Store::<&str>::with_deferred_free(None));
     let log = Log::default();
     let handle = store.insert("a", sound(64, &log)).unwrap().into_handle();
@@ -110,6 +119,7 @@ fn memory_is_freed_on_the_collecting_thread() {
 
 #[test]
 fn waiting_sounds_still_count_until_collected() {
+    let _alone = alone();
     let store: Store<u32> = Store::with_deferred_free(Some(100));
     let log = Log::default();
     store.insert(1, sound(20, &log)).unwrap(); // 80 bytes, unused
@@ -135,6 +145,7 @@ fn waiting_sounds_still_count_until_collected() {
 
 #[test]
 fn a_dropped_store_frees_what_nobody_holds_and_orphans_the_rest() {
+    let _alone = alone();
     let log = Log::default();
     let held = {
         let store: Store<u32> = Store::with_deferred_free(None);
@@ -154,6 +165,7 @@ fn a_dropped_store_frees_what_nobody_holds_and_orphans_the_rest() {
 /// key already taken, and a load that does not fit.
 #[test]
 fn sounds_given_but_not_stored_wait_for_collect() {
+    let _alone = alone();
     let store: Store<u32> = Store::with_deferred_free(Some(100));
     let log = Log::default();
     store.insert(1, sound(10, &log)).unwrap();
