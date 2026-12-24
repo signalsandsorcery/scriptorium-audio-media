@@ -252,6 +252,8 @@ seconds, every sample correct. The system calls for macOS and Windows have only 
   [`scriptorium-flac`](crates/scriptorium-flac/README.md) reads and writes 16 and 24-bit stereo FLAC, and `scriptorium_codec::qoa`
   reads and writes QOA.
 
+[`scriptorium-midi`](crates/scriptorium-midi/README.md) reads and writes standard MIDI files: notes, tempo, meter and controllers.
+
 ## Tested
 
 - The tests check every 8, 16 and 24-bit WAV sample value, and that each one survives being read and written again.
