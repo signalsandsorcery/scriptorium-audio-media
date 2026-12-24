@@ -66,6 +66,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 From a clone, `cargo run -p scriptorium-codec --example wav_info -- song.wav` describes any WAV or AIFF file you have.
 
+To draw a file's wave, `extend_outline` gives the lowest and highest sample of each stretch, piece by piece as the file is read.
+
 `scriptorium-codec` works on bytes and samples. It opens no files and starts no threads, so it also works in a web page.
 It has no dependencies and no unsafe code. For files too large for memory, use `parse_header` with `DataDecoder`.
 
