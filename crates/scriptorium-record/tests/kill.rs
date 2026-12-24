@@ -1,12 +1,12 @@
 //! Real processes, killed while recording, and recoveries that race.
 #![cfg(not(target_family = "wasm"))]
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scriptorium_record::{
     Disk, Ended, Found, Origin, Report, Step, TakeFormat, TakeOptions, recover, start,
@@ -136,6 +136,21 @@ fn recovery_beside_a_live_recorder_never_touches_it() {
     let _ = fs::remove_dir_all(folder);
 }
 
+/// Recovers as an app does: what somebody else holds is asked for again.
+fn recover_when_free(folder: &Path) -> Vec<Found> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = recover(&Disk, folder, ORIGIN).expect("recover");
+        let in_use = found.iter().any(|f| matches!(f, Found::InUse(_)));
+        if !in_use || Instant::now() > end {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every second round a stranger holds the files for a moment. That happens by itself where a program is started: until
+/// it runs, it has a copy of every open file, and of its lock.
 #[test]
 fn racing_recoveries_finish_a_take_once() {
     for round in 0..30 {
@@ -147,12 +162,23 @@ fn racing_recoveries_finish_a_take_once() {
         while matches!(writer.poll(), Step::Busy) {}
         drop(writer);
 
+        let stranger: Vec<File> = fs::read_dir(&folder)
+            .expect("list")
+            .filter(|_| round % 2 == 1)
+            .map(|file| {
+                let file = File::open(file.expect("a file").path()).expect("open");
+                file.lock().expect("lock");
+                file
+            })
+            .collect();
         let racers: Vec<_> = (0..4)
             .map(|_| {
                 let folder = folder.clone();
-                thread::spawn(move || recover(&Disk, &folder, ORIGIN).expect("recover"))
+                thread::spawn(move || recover_when_free(&folder))
             })
             .collect();
+        thread::sleep(Duration::from_millis(5));
+        drop(stranger);
         let recovered = racers
             .into_iter()
             .flat_map(|racer| racer.join().expect("no panic"))
