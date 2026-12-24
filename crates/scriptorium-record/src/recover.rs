@@ -70,6 +70,10 @@ pub enum Doubt {
 ///
 /// Takes in progress are never touched. Safe to interrupt and run again, also
 /// in several programs at once.
+///
+/// On Unix a take can be [`Found::InUse`] for a moment although nobody records
+/// it: a program that is being started holds a copy of every open file until it
+/// runs. Ask again a little later before telling the user.
 pub fn recover<S: Storage>(storage: &S, folder: &Path, origin: Origin) -> io::Result<Vec<Found>> {
     let folder = if folder.as_os_str().is_empty() {
         Path::new(".")
