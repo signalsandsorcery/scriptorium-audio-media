@@ -14,4 +14,4 @@ publish = false
 
 [dev-dependencies]
 scriptorium-stream = { path = "../../crates/scriptorium-stream", default-features = false }
-scriptorium-stream-v01 = { package = "scriptorium-stream", git = "https://github.com/shiehn/scriptorium-audio-media.git", rev = "d5ab0851467688fe9e4795d381585a92f0d0ab64", default-features = false }
+scriptorium-stream-v01 = { package = "scriptorium-stream", git = "https://github.com/signalsandsorcery/scriptorium-audio-media.git", rev = "d5ab0851467688fe9e4795d381585a92f0d0ab64", default-features = false }
