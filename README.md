@@ -243,14 +243,18 @@ seconds, every sample correct. The system calls for macOS and Windows have only 
 | WAV, RF64, BW64 | 8, 16, 24 and 32-bit integer; 32 and 64-bit float |
 | AIFF | 1 to 32-bit integer |
 | AIFF-C | The same, in either byte order; 32 and 64-bit float |
+| FLAC, with the feature `flac` | 4 to 24-bit integer |
 
 - **1 to 8 channels,** at 1 Hz to 1.536 MHz.
 - **Exact:** integers up to 24 bits and 32-bit floats convert without rounding. NaN and infinity become 0 and are counted.
 - **Damaged files:** a cut-off file gives the whole frames it still has, with a note in the header. Anything it can't
   understand is refused with a reason.
-- **Not supported by this reader:** compressed formats such as ADPCM, A-law, μ-law, MP3 and FLAC, and tags or other metadata.
-  [`scriptorium-flac`](crates/scriptorium-flac/README.md) reads and writes 16 and 24-bit stereo FLAC, and `scriptorium_codec::qoa`
-  reads and writes QOA.
+- **FLAC is a feature:** with `features = ["flac"]` the codec also uses our own `scriptorium-flac`, which has no dependencies
+  either. `decode` takes WAV and AIFF; `flac::is_flac` tells a FLAC file by its first bytes, and
+  `flac::FlacReader` and `flac::decode_flac` read it. A damaged file gives what comes before the damage, and then the reason.
+- **Not supported:** ADPCM, A-law, μ-law and MP3, 32-bit FLAC, and tags or other metadata.
+  [`scriptorium-flac`](crates/scriptorium-flac/README.md) writes 16 and 24-bit stereo FLAC, and `scriptorium_codec::qoa` reads
+  and writes QOA.
 
 ## Tested
 

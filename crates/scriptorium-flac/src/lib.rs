@@ -235,37 +235,51 @@ impl BitWriter {
 
 struct BitReader<'a> {
     data: &'a [u8],
-    pos: usize,
-    bit: u8,
+    /// Bits read, from the start of `data`.
+    at: u64,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8], pos: usize) -> Self {
-        Self { data, pos, bit: 0 }
+        Self {
+            data,
+            at: pos as u64 * 8,
+        }
     }
 
-    fn read_bits(&mut self, mut count: u8) -> Result<u64, FlacError> {
-        if count > 64 {
-            return Err(FlacError::BadSubframe("bit count exceeds 64"));
-        }
-        let mut out: u64 = 0;
-        while count > 0 {
-            if self.pos >= self.data.len() {
-                return Err(FlacError::Truncated);
+    /// The next bits, from the top. At least 57 of them are the stream's; past its end they are 0.
+    fn peek(&self) -> u64 {
+        let pos = usize::try_from(self.at / 8).unwrap_or(usize::MAX);
+        let rest = self.data.get(pos..).unwrap_or_default();
+        let word = match rest.first_chunk::<8>() {
+            Some(bytes) => u64::from_be_bytes(*bytes),
+            None => {
+                let mut bytes = [0; 8];
+                bytes[..rest.len()].copy_from_slice(rest);
+                u64::from_be_bytes(bytes)
             }
-            let avail = 8 - self.bit;
-            let take = count.min(avail);
-            let shift = avail - take;
-            let mask = ((1u16 << take) - 1) as u8;
-            let chunk = (self.data[self.pos] >> shift) & mask;
-            out = (out << take) | (chunk as u64);
-            self.bit += take;
-            count -= take;
-            if self.bit == 8 {
-                self.bit = 0;
-                self.pos += 1;
-            }
+        };
+        word << (self.at % 8)
+    }
+
+    fn skip(&mut self, count: u32) -> Result<(), FlacError> {
+        self.at += u64::from(count);
+        if self.at > self.data.len() as u64 * 8 {
+            return Err(FlacError::Truncated);
         }
+        Ok(())
+    }
+
+    /// At most 32 bits.
+    fn read_bits(&mut self, count: u8) -> Result<u64, FlacError> {
+        if count == 0 {
+            return Ok(0);
+        }
+        if count > 32 {
+            return Err(FlacError::BadSubframe("bit count exceeds 32"));
+        }
+        let out = self.peek() >> (64 - u32::from(count));
+        self.skip(u32::from(count))?;
         Ok(out)
     }
 
@@ -280,26 +294,27 @@ impl<'a> BitReader<'a> {
 
     fn read_unary(&mut self) -> Result<u32, FlacError> {
         let mut zeros: u32 = 0;
-        while self.read_bits(1)? == 0 {
-            zeros = zeros
-                .checked_add(1)
-                .ok_or(FlacError::BadSubframe("unary overflow"))?;
+        loop {
+            // 57 bits are sure to be there, or the stream ends in them, which `skip` finds.
+            let run = self.peek().leading_zeros().min(57);
+            zeros += run;
+            if run < 57 {
+                self.skip(run + 1)?;
+                return Ok(zeros);
+            }
+            self.skip(run)?;
             if zeros > 1_000_000 {
                 return Err(FlacError::BadSubframe("unary runaway"));
             }
         }
-        Ok(zeros)
     }
 
     fn align_byte(&mut self) {
-        if self.bit > 0 {
-            self.bit = 0;
-            self.pos += 1;
-        }
+        self.at = self.at.next_multiple_of(8);
     }
 
     fn byte_pos(&self) -> usize {
-        self.pos
+        (self.at / 8) as usize
     }
 }
 
@@ -876,8 +891,19 @@ pub fn encode_stereo(
     Ok(out)
 }
 
-/// Parse STREAMINFO and return `(info, audio_data_offset)`.
+/// Parse STREAMINFO and return `(info, audio_data_offset)`. Stereo of 16 or 24 bits only: [`Reader`] takes the rest.
 pub fn parse_stream_info(bytes: &[u8]) -> Result<(StreamInfo, usize), FlacError> {
+    let (si, pos) = any_stream_info(bytes)?;
+    if si.channels != 2 || (si.bits_per_sample != 16 && si.bits_per_sample != 24) {
+        return Err(FlacError::UnsupportedFormat(
+            "only 16/24-bit stereo supported",
+        ));
+    }
+    Ok((si, pos))
+}
+
+/// STREAMINFO, whatever it says, and where the audio begins.
+fn any_stream_info(bytes: &[u8]) -> Result<(StreamInfo, usize), FlacError> {
     if bytes.len() < 4 || &bytes[0..4] != b"fLaC" {
         return Err(FlacError::BadMagic);
     }
@@ -940,11 +966,6 @@ pub fn parse_stream_info(bytes: &[u8]) -> Result<(StreamInfo, usize), FlacError>
     let si = info.ok_or(FlacError::MissingStreamInfo)?;
     if si.sample_rate == 0 {
         return Err(FlacError::InvalidInput("sample rate must be > 0"));
-    }
-    if si.channels != 2 || (si.bits_per_sample != 16 && si.bits_per_sample != 24) {
-        return Err(FlacError::UnsupportedFormat(
-            "only 16/24-bit stereo supported",
-        ));
     }
     Ok((si, pos))
 }
@@ -1100,11 +1121,35 @@ fn decode_subframe(
     Ok(samples)
 }
 
+/// One frame, decoded.
+struct Frame {
+    /// The frame's number, or that of its first sample if `by_sample`.
+    number: u64,
+    by_sample: bool,
+    /// Samples in each channel.
+    len: u32,
+    byte_len: usize,
+    bits_per_sample: u8,
+    channels: Vec<Vec<i32>>,
+}
+
+/// A stereo frame as `(number, samples, bytes, interleaved)`.
 fn decode_frame_at(
     bytes: &[u8],
     info: &StreamInfo,
     start: usize,
 ) -> Result<(u64, u32, usize, Vec<i32>), FlacError> {
+    let frame = read_frame(bytes, info, start)?;
+    let [left, right] = &frame.channels[..] else {
+        return Err(FlacError::UnsupportedFormat(
+            "unsupported channel assignment",
+        ));
+    };
+    let interleaved = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
+    Ok((frame.number, frame.len, frame.byte_len, interleaved))
+}
+
+fn read_frame(bytes: &[u8], info: &StreamInfo, start: usize) -> Result<Frame, FlacError> {
     if start + 6 > bytes.len() {
         return Err(FlacError::Truncated);
     }
@@ -1120,7 +1165,7 @@ fn decode_frame_at(
     }
 
     let mut pos = start + 4;
-    let frame_number = decode_utf8_number(bytes, &mut pos)?;
+    let number = decode_utf8_number(bytes, &mut pos)?;
 
     let block_size: u32 = match bs_code {
         1 => 192,
@@ -1162,25 +1207,32 @@ fn decode_frame_at(
 
     let bps = match ss_code {
         0 => info.bits_per_sample,
+        1 => 8,
+        2 => 12,
         4 => 16,
+        5 => 20,
         6 => 24,
         _ => return Err(FlacError::UnsupportedFormat("unsupported frame bit depth")),
     };
 
     let mut br = BitReader::new(bytes, pos);
-    let (l_bps, r_bps) = match ch_code {
-        0x1 => (bps, bps),     // independent stereo
-        0x8 => (bps, bps + 1), // left/side
-        0x9 => (bps + 1, bps), // right/side
-        0xA => (bps, bps + 1), // mid/side (RFC 9639: mid=bps, side=bps+1)
-        _ => {
-            return Err(FlacError::UnsupportedFormat(
-                "unsupported channel assignment",
-            ));
-        }
+    // How much deeper each channel is than the sound: the difference of two channels needs one bit more.
+    let deeper: &[u8] = match ch_code {
+        0x0..=0x7 => &[0; 8][..usize::from(ch_code) + 1], // each on its own
+        0x8 => &[0, 1],                                   // left/side
+        0x9 => &[1, 0],                                   // right/side
+        0xA => &[0, 1],                                   // mid/side
+        _ => &[],
     };
-    let mut left = decode_subframe(&mut br, block_size as usize, l_bps)?;
-    let mut right = decode_subframe(&mut br, block_size as usize, r_bps)?;
+    if deeper.len() != usize::from(info.channels) {
+        return Err(FlacError::UnsupportedFormat(
+            "unsupported channel assignment",
+        ));
+    }
+    let mut channels = Vec::with_capacity(deeper.len());
+    for more in deeper {
+        channels.push(decode_subframe(&mut br, block_size as usize, bps + more)?);
+    }
     br.align_byte();
     let crc_pos = br.byte_pos();
     if crc_pos + 2 > bytes.len() {
@@ -1192,34 +1244,29 @@ fn decode_frame_at(
         return Err(FlacError::BadFrameCrc);
     }
 
-    match ch_code {
-        0x8 => {
-            for i in 0..block_size as usize {
-                right[i] = left[i].wrapping_sub(right[i]);
+    if let [left, right] = &mut channels[..] {
+        for (l, r) in left.iter_mut().zip(right) {
+            match ch_code {
+                0x8 => *r = l.wrapping_sub(*r),
+                0x9 => *l = l.wrapping_add(*r),
+                0xA => {
+                    let side = *r;
+                    let mid = (*l << 1) | (side & 1);
+                    *l = mid.wrapping_add(side) >> 1;
+                    *r = mid.wrapping_sub(side) >> 1;
+                }
+                _ => break,
             }
         }
-        0x9 => {
-            for i in 0..block_size as usize {
-                left[i] = left[i].wrapping_add(right[i]);
-            }
-        }
-        0xA => {
-            for i in 0..block_size as usize {
-                let side = right[i];
-                let mid = (left[i] << 1) | (side & 1);
-                left[i] = mid.wrapping_add(side) >> 1;
-                right[i] = mid.wrapping_sub(side) >> 1;
-            }
-        }
-        _ => {}
     }
-
-    let mut interleaved = Vec::with_capacity(block_size as usize * 2);
-    for i in 0..block_size as usize {
-        interleaved.push(left[i]);
-        interleaved.push(right[i]);
-    }
-    Ok((frame_number, block_size, crc_pos + 2 - start, interleaved))
+    Ok(Frame {
+        number,
+        by_sample: bytes[start + 1] & 1 != 0,
+        len: block_size,
+        byte_len: crc_pos + 2 - start,
+        bits_per_sample: bps,
+        channels,
+    })
 }
 
 /// Build a verified frame index over the entire FLAC stream, rejecting CRC/order errors.
@@ -1278,6 +1325,98 @@ pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> 
         out.extend_from_slice(&decode_frame(bytes, &info, entry)?);
     }
     Ok((info, out))
+}
+
+/// Reads a stream frame by frame, a fraction of a second at a time: 1 to 8 channels of 4 to 24 bits, and blocks of one
+/// length or of many.
+///
+/// Every CRC is checked, and that each frame follows the one before it.
+///
+/// ```
+/// let interleaved: Vec<i32> = (0..2_000).collect();
+/// let bytes = scriptorium_flac::encode_stereo(&interleaved, 48_000, 16, 256)?;
+/// let mut reader = scriptorium_flac::Reader::new(&bytes)?;
+/// let mut left = Vec::new();
+/// while let Some(channels) = reader.next_frame()? {
+///     left.extend(&channels[0]);
+/// }
+/// assert_eq!((left.len(), left[999]), (1_000, 1_998));
+/// # Ok::<(), scriptorium_flac::FlacError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Reader<B> {
+    bytes: B,
+    info: StreamInfo,
+    at: usize,
+    frames: u64,
+    samples: u64,
+}
+
+impl<B: AsRef<[u8]>> Reader<B> {
+    /// Reads the header.
+    pub fn new(bytes: B) -> Result<Self, FlacError> {
+        let (info, at) = any_stream_info(bytes.as_ref())?;
+        if !(4..=24).contains(&info.bits_per_sample) {
+            return Err(FlacError::UnsupportedFormat(
+                "more than 24 bits a sample are not supported",
+            ));
+        }
+        Ok(Self {
+            bytes,
+            info,
+            at,
+            frames: 0,
+            samples: 0,
+        })
+    }
+
+    /// What the header says.
+    pub fn info(&self) -> &StreamInfo {
+        &self.info
+    }
+
+    /// Samples of each channel read so far.
+    pub fn position(&self) -> u64 {
+        self.samples
+    }
+
+    /// The next frame's samples, a list for each channel. `None` at the end: after as many samples as the header names,
+    /// or at the end of the bytes if it names none.
+    ///
+    /// After an error nothing more can be read, and what came before it is good.
+    pub fn next_frame(&mut self) -> Result<Option<Vec<Vec<i32>>>, FlacError> {
+        let bytes = self.bytes.as_ref();
+        let total = self.info.total_samples;
+        if self.samples >= total && (total > 0 || self.at >= bytes.len()) {
+            return Ok(None);
+        }
+        let mut frame = read_frame(bytes, &self.info, self.at)?;
+        if frame.bits_per_sample != self.info.bits_per_sample {
+            return Err(FlacError::UnsupportedFormat("the depth changes"));
+        }
+        let expected = if frame.by_sample {
+            self.samples
+        } else {
+            self.frames
+        };
+        if frame.number != expected {
+            return Err(FlacError::FrameOutOfOrder {
+                expected,
+                got: frame.number,
+            });
+        }
+        self.at += frame.byte_len;
+        self.frames += 1;
+        self.samples += u64::from(frame.len);
+        if total > 0 && self.samples > total {
+            let more = (self.samples - total) as usize;
+            for channel in &mut frame.channels {
+                channel.truncate(channel.len() - more);
+            }
+            self.samples = total;
+        }
+        Ok(Some(frame.channels))
+    }
 }
 
 /// A whole 16-bit stream decoded once, with where each frame starts.

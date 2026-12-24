@@ -147,6 +147,10 @@ dependencies = [
 [[package]]
 name = "scriptorium-codec"
 version = "0.3.0"
+dependencies = [
+ "scriptorium-codec",
+ "scriptorium-flac",
+]
 
 [[package]]
 name = "scriptorium-flac"
