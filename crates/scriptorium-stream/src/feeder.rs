@@ -794,9 +794,13 @@ impl<S: Frames> Feeder<S> {
         let (main, spare) = (self.main, self.spare());
         let side = self.job.is_some() && self.has_work(spare);
         let waiting = self.job.filter(|j| !matches!(j.goal, Goal::Prepared(_)));
+        // Among places that can wait, the one with the least comes first: a jump of
+        // several streams waits for the last of them. A thousandth of what it holds
+        // tells equals apart and changes no other rank.
+        let loaded = self.seconds(self.lanes[spare].ahead());
+        let later = LATER + loaded / 1000.0;
         if !self.live() {
-            let ahead = self.seconds(self.lanes[spare].ahead());
-            return side.then_some((spare, if waiting.is_some() { ahead } else { LATER }));
+            return side.then_some((spare, if waiting.is_some() { loaded } else { later }));
         }
         let ahead = self.lanes[main].ahead();
         let command = side && waiting.is_some_and(|j| j.token == NONE);
@@ -825,7 +829,7 @@ impl<S: Frames> Feeder<S> {
         } else if lane == main {
             self.seconds(ahead)
         } else {
-            LATER
+            later
         };
         Some((lane, urgency))
     }

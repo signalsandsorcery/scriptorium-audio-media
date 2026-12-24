@@ -10,7 +10,8 @@ pub struct Need {
     /// The same as a part of the lane, 0.0 to 1.0.
     pub fullness: f32,
     /// Sort key for [`next_up`], in seconds. Lower is more urgent. A prepared
-    /// place ranks behind every stream less than half full.
+    /// place ranks behind every stream less than half full. Of several prepared
+    /// places, the one with the least loaded ranks first.
     pub urgency: f64,
     /// When to call `fill` again.
     pub again: Again,

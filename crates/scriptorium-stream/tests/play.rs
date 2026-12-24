@@ -417,6 +417,34 @@ fn the_emptiest_stream_is_served_first() {
     assert_eq!(next_up([]), Next::Wait(Duration::from_millis(10)));
 }
 
+/// Streams that will jump together are ready together: each gets its first step
+/// before any gets a second one, whichever comes first in the list.
+#[test]
+fn places_that_are_prepared_together_are_loaded_in_turns() {
+    let mut streams: Vec<_> = (0..4).map(|_| open(ramp(1000, 10), at(0))).collect();
+    for (reader, feeder) in &mut streams {
+        play(reader, feeder, 10);
+        reader.prepare(at(500)).unwrap();
+        // The playing place has nothing left to load.
+        while feeder.need().urgency < 5.0 {
+            feeder.fill().unwrap();
+        }
+    }
+    let mut served = Vec::new();
+    while let Next::Serve(n) = next_up(streams.iter_mut().map(|(_, feeder)| feeder.need())) {
+        streams[n].1.fill().unwrap();
+        served.push(n);
+        if served.len() == 4 {
+            let ready = |(reader, _): &(Reader, _)| reader.is_prepared(at(500));
+            assert!(streams.iter().all(ready), "served {served:?}");
+        }
+    }
+    // A lane is ten steps. With its last one a stream tops up what it plays, too.
+    for round in served[..36].chunks(4) {
+        assert_eq!(round, [0, 1, 2, 3], "served {served:?}");
+    }
+}
+
 /// The feeder reuses a slot only after the reader has played it: a reader that
 /// stops while the feeder runs on, then reads in odd sizes up to the lane less
 /// its fade reserve, hears every frame.
