@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
-description = "Clean-room MIT 16/24-bit stereo FLAC encoder and frame-indexed decoder (zero deps, zero unsafe)"
+description = "Reads FLAC with 1 to 8 channels of 4 to 24 bits, from any frame, and writes 16 and 24-bit stereo, with no dependencies and no unsafe code"
 readme = "README.md"
 
 [package.metadata.docs.rs]
