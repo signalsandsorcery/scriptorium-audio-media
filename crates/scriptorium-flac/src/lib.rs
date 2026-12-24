@@ -165,7 +165,9 @@ pub fn crc16(data: &[u8]) -> u16 {
 
 struct BitWriter {
     buf: Vec<u8>,
-    cur: u8,
+    /// The bits that do not fill a byte yet, at the bottom. What lies above them has been written.
+    cur: u64,
+    /// How many they are: 0 to 7 between two calls.
     bits: u8,
 }
 
@@ -178,23 +180,14 @@ impl BitWriter {
         }
     }
 
-    fn write_bits(&mut self, value: u64, mut count: u8) {
-        while count > 0 {
-            let take = count.min(8 - self.bits);
-            let shift = count - take;
-            let chunk = ((value >> shift) & ((1u64 << take) - 1)) as u8;
-            self.cur = if take == 8 {
-                chunk
-            } else {
-                (self.cur << take) | chunk
-            };
-            self.bits += take;
-            count -= take;
-            if self.bits == 8 {
-                self.buf.push(self.cur);
-                self.cur = 0;
-                self.bits = 0;
-            }
+    /// The low `count` bits of `value`, at most 56.
+    fn write_bits(&mut self, value: u64, count: u8) {
+        debug_assert!(count <= 56);
+        self.cur = (self.cur << count) | (value & ((1u64 << count) - 1));
+        self.bits += count;
+        while self.bits >= 8 {
+            self.bits -= 8;
+            self.buf.push((self.cur >> self.bits) as u8);
         }
     }
 
@@ -220,10 +213,7 @@ impl BitWriter {
 
     fn align_zero(&mut self) {
         if self.bits > 0 {
-            self.cur <<= 8 - self.bits;
-            self.buf.push(self.cur);
-            self.cur = 0;
-            self.bits = 0;
+            self.write_bits(0, 8 - self.bits);
         }
     }
 
@@ -389,28 +379,10 @@ fn check_sample_range(sample: i32, bps: u8) -> Result<(), FlacError> {
     Ok(())
 }
 
+/// A residual as Rice codes want it: 0, -1, 1, -2, 2 … become 0, 1, 2, 3, 4 …
 #[inline]
-fn fixed_predict(samples: &[i32], i: usize, order: usize) -> i64 {
-    match order {
-        0 => 0,
-        1 => samples[i - 1] as i64,
-        2 => 2 * samples[i - 1] as i64 - samples[i - 2] as i64,
-        3 => 3 * samples[i - 1] as i64 - 3 * samples[i - 2] as i64 + samples[i - 3] as i64,
-        4 => {
-            4 * samples[i - 1] as i64 - 6 * samples[i - 2] as i64 + 4 * samples[i - 3] as i64
-                - samples[i - 4] as i64
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[inline]
-fn fold_residual(r: i32) -> u64 {
-    if r >= 0 {
-        (r as u64) << 1
-    } else {
-        (((-(r as i64)) - 1) as u64) << 1 | 1
-    }
+fn fold_residual(r: i32) -> u32 {
+    ((r << 1) ^ (r >> 31)) as u32
 }
 
 struct RicePlan {
@@ -420,97 +392,129 @@ struct RicePlan {
     total_bits: u64,
 }
 
-fn best_rice_for_slice(folded: &[u64]) -> Option<(u8, u64)> {
-    if folded.is_empty() {
-        return None;
-    }
-    let sum: u128 = folded.iter().map(|&v| v as u128).sum();
-    let mean = (sum / (folded.len() as u128)) as u64;
-    let base_k = if mean == 0 {
-        0u8
-    } else {
-        (63 - mean.leading_zeros()) as u8
-    };
-    let start_k = base_k.saturating_sub(2);
-    let end_k = base_k.saturating_add(2).min(30);
+/// The largest partition order that is tried.
+const MOST_SPLITS: usize = 4;
+/// The largest Rice parameter that is tried.
+const MOST_K: usize = 30;
 
-    let mut best: Option<(u8, u64)> = None;
-    for k in start_k..=end_k {
-        let mut bits = 0u64;
-        let mut valid = true;
-        for &u in folded {
-            let q = u >> k;
-            if q > 65_535 {
-                valid = false;
-                break;
-            }
-            bits = bits.saturating_add(q + 1 + k as u64);
+/// What the choice of a Rice parameter needs to know of a run of folded residuals. Two neighbours add up to the run of both.
+#[derive(Clone, Copy)]
+struct Run {
+    count: u64,
+    sum: u64,
+    most: u32,
+    /// For each parameter `k`, the sum of `residual >> k`. Only those that some run may ask for are filled.
+    quotients: [u64; MOST_K + 1],
+}
+
+impl Run {
+    const EMPTY: Run = Run {
+        count: 0,
+        sum: 0,
+        most: 0,
+        quotients: [0; MOST_K + 1],
+    };
+
+    fn and(&self, other: &Run) -> Run {
+        let mut both = *self;
+        both.count += other.count;
+        both.sum += other.sum;
+        both.most = both.most.max(other.most);
+        for (sum, more) in both.quotients.iter_mut().zip(other.quotients) {
+            *sum += more;
         }
-        if valid && best.is_none_or(|(_, b)| bits < b) {
-            best = Some((k, bits));
-        }
+        both
     }
-    best
+
+    /// The parameters that are tried: two to each side of the mean's size.
+    fn tried(&self) -> std::ops::RangeInclusive<usize> {
+        let mean = self.sum / self.count.max(1);
+        let size = mean.checked_ilog2().unwrap_or(0) as usize;
+        size.saturating_sub(2)..=(size + 2).min(MOST_K)
+    }
+
+    /// The best parameter and the bits it takes.
+    fn best(&self) -> Option<(u8, u64)> {
+        let mut best: Option<(u8, u64)> = None;
+        for k in self.tried() {
+            // A quotient beyond this is not written.
+            if self.most >> k > 65_535 {
+                continue;
+            }
+            let bits = self.quotients[k] + self.count * (1 + k as u64);
+            if best.is_none_or(|(_, least)| bits < least) {
+                best = Some((k as u8, bits));
+            }
+        }
+        best
+    }
 }
 
 /// Choose optimal RFC 9639 partitioned Rice plan (partition order 0..=4) for `folded` residuals.
+///
+/// The residuals are summed once, in the smallest partitions. The larger ones are sums of those.
 fn best_rice_for_residuals(
-    folded: &[u64],
+    folded: &[u32],
     block_size: usize,
     pred_order: usize,
 ) -> Option<RicePlan> {
-    if folded.is_empty() {
+    if folded.is_empty() || block_size != folded.len() + pred_order {
         return None;
     }
-    let mut best: Option<RicePlan> = None;
-    for p_order in 0..=4u8 {
-        let parts = 1usize << p_order;
-        if !block_size.is_multiple_of(parts) {
-            continue;
-        }
-        let part_size = block_size / parts;
-        if part_size <= pred_order {
-            continue;
-        }
-        let mut ks = Vec::with_capacity(parts);
-        let mut max_k = 0u8;
-        let mut body_bits = 0u64;
-        let mut cursor = 0usize;
-        let mut ok = true;
-        for p in 0..parts {
-            let count = if p == 0 {
-                part_size - pred_order
+    let splits = (0..=MOST_SPLITS)
+        .take_while(|&order| {
+            block_size.is_multiple_of(1 << order) && block_size >> order > pred_order
+        })
+        .last()?;
+    let mut runs = [Run::EMPTY; 1 << MOST_SPLITS];
+    let mut from = 0;
+    for (at, run) in runs[..1 << splits].iter_mut().enumerate() {
+        let to = (at + 1) * (block_size >> splits) - pred_order;
+        let part = &folded[from..to];
+        run.count = part.len() as u64;
+        run.sum = part.iter().map(|&v| u64::from(v)).sum();
+        run.most = part.iter().copied().max().unwrap_or(0);
+        from = to;
+    }
+    // The mean of a run lies between the means of its halves, so these are all the parameters that any run asks for.
+    let asked = runs[..1 << splits].iter().map(Run::tried);
+    let (low, high) = asked.fold((MOST_K, 0), |(low, high), k| {
+        (low.min(*k.start()), high.max(*k.end()))
+    });
+    from = 0;
+    for run in &mut runs[..1 << splits] {
+        let part = &folded[from..from + run.count as usize];
+        for (k, sum) in (low..=high).zip(&mut run.quotients[low..=high]) {
+            // Sums of 32 bits are twice as fast, and nearly always enough.
+            *sum = if u64::from(run.most >> k) * run.count <= u64::from(u32::MAX) {
+                u64::from(part.iter().map(|&v| v >> k).sum::<u32>())
             } else {
-                part_size
+                part.iter().map(|&v| u64::from(v >> k)).sum()
             };
-            let end = cursor + count;
-            if end > folded.len() {
-                ok = false;
-                break;
-            }
-            if let Some((k, bits)) = best_rice_for_slice(&folded[cursor..end]) {
-                ks.push(k);
-                max_k = max_k.max(k);
-                body_bits = body_bits.saturating_add(bits);
-            } else {
-                ok = false;
-                break;
-            }
-            cursor = end;
         }
-        if !ok || cursor != folded.len() {
-            continue;
+        from += part.len();
+    }
+
+    let mut best: Option<RicePlan> = None;
+    for order in (0..=splits).rev() {
+        let parts = 1usize << order;
+        let chosen: Option<Vec<(u8, u64)>> = runs[..parts].iter().map(Run::best).collect();
+        if let Some(chosen) = chosen {
+            let method = u8::from(chosen.iter().any(|(k, _)| *k > 14));
+            let body: u64 = chosen.iter().map(|(_, bits)| bits).sum();
+            let total_bits = 2 + 4 + parts as u64 * (4 + u64::from(method)) + body;
+            // Of two that take the same, the one with fewer partitions.
+            if best.as_ref().is_none_or(|b| total_bits <= b.total_bits) {
+                best = Some(RicePlan {
+                    method,
+                    p_order: order as u8,
+                    ks: chosen.iter().map(|(k, _)| *k).collect(),
+                    total_bits,
+                });
+            }
         }
-        let method = if max_k <= 14 { 0u8 } else { 1u8 };
-        let param_bits = if method == 0 { 4u64 } else { 5u64 };
-        let total_bits = 2u64 + 4u64 + (parts as u64) * param_bits + body_bits;
-        if best.as_ref().is_none_or(|b| total_bits < b.total_bits) {
-            best = Some(RicePlan {
-                method,
-                p_order,
-                ks,
-                total_bits,
-            });
+        for at in 0..parts / 2 {
+            runs[at] = runs[2 * at].and(&runs[2 * at + 1]);
         }
     }
     best
@@ -518,7 +522,7 @@ fn best_rice_for_residuals(
 
 fn write_rice_residual(
     bw: &mut BitWriter,
-    folded: &[u64],
+    folded: &[u32],
     block_size: usize,
     pred_order: usize,
     plan: &RicePlan,
@@ -538,6 +542,7 @@ fn write_rice_residual(
         bw.write_bits(k as u64, param_bits);
         let rem_mask = if k == 0 { 0u64 } else { (1u64 << k) - 1 };
         for &u in &folded[cursor..cursor + count] {
+            let u = u64::from(u);
             bw.write_unary(u >> k);
             if k > 0 {
                 bw.write_bits(u & rem_mask, k);
@@ -554,22 +559,45 @@ struct LpcCandidate {
     shift: u8,
     rice: RicePlan,
     total_bits: u64,
-    folded: Vec<u64>,
+    folded: Vec<u32>,
 }
 
-/// Compute quantized RFC 9639 LPC coefficients for orders 1..=4 using Levinson-Durbin autocorrelation.
-fn compute_lpc_candidate(samples: &[i32], order: usize, bps: u8) -> Option<LpcCandidate> {
+/// What the predictor of `N` coefficients leaves over, folded. `None` when some of it does not fit 32 bits.
+fn lpc_residuals<const N: usize>(samples: &[i32], coeffs: &[i32], shift: u8) -> Option<Vec<u32>> {
+    // The coefficients in the order of the samples they stand for, the oldest first.
+    let coeffs: [i64; N] = std::array::from_fn(|at| i64::from(coeffs[N - 1 - at]));
+    let mut wide = false;
+    let residuals = samples.array_windows::<N>().zip(&samples[N..]);
+    let folded = residuals.map(|(before, &sample)| {
+        let sum: i64 = (0..N).map(|at| coeffs[at] * i64::from(before[at])).sum();
+        let left = i64::from(sample) - (sum >> shift);
+        wide |= left != i64::from(left as i32);
+        fold_residual(left as i32)
+    });
+    let folded = folded.collect();
+    (!wide).then_some(folded)
+}
+
+/// How a block resembles itself 0 to 4 samples later.
+fn autocorrelation(samples: &[i32]) -> [f64; 5] {
+    std::array::from_fn(|lag| {
+        let later = samples.get(lag..).unwrap_or_default();
+        // From the first to the last: another order would round to other sums, and give other files.
+        let products = later.iter().zip(samples);
+        products.fold(0.0, |sum, (&a, &b)| sum + f64::from(a) * f64::from(b))
+    })
+}
+
+/// Compute quantized RFC 9639 LPC coefficients for orders 1..=4 using Levinson-Durbin on the block's autocorrelation `r`.
+fn compute_lpc_candidate(
+    samples: &[i32],
+    r: &[f64; 5],
+    order: usize,
+    bps: u8,
+) -> Option<LpcCandidate> {
     let n = samples.len();
     if n <= order + 4 || !(1..=4).contains(&order) {
         return None;
-    }
-    let mut r = [0.0f64; 5];
-    for lag in 0..=order {
-        let mut sum = 0.0f64;
-        for i in lag..n {
-            sum += (samples[i] as f64) * (samples[i - lag] as f64);
-        }
-        r[lag] = sum;
     }
     if r[0] <= 1.0 {
         return None;
@@ -616,19 +644,12 @@ fn compute_lpc_candidate(samples: &[i32], order: usize, bps: u8) -> Option<LpcCa
         .map(|&c| ((c * scale).round() as i32).clamp(min_q, max_q))
         .collect();
 
-    let mut folded = Vec::with_capacity(n - order);
-    for i in order..n {
-        let mut sum: i64 = 0;
-        for (j, &qc) in qcoeffs.iter().enumerate() {
-            sum += (qc as i64) * (samples[i - j - 1] as i64);
-        }
-        let pred = sum >> shift;
-        let r = (samples[i] as i64) - pred;
-        if r < i32::MIN as i64 || r > i32::MAX as i64 {
-            return None;
-        }
-        folded.push(fold_residual(r as i32));
-    }
+    let folded = match order {
+        1 => lpc_residuals::<1>(samples, &qcoeffs, shift),
+        2 => lpc_residuals::<2>(samples, &qcoeffs, shift),
+        3 => lpc_residuals::<3>(samples, &qcoeffs, shift),
+        _ => lpc_residuals::<4>(samples, &qcoeffs, shift),
+    }?;
     let rice = best_rice_for_residuals(&folded, n, order)?;
     // Subframe header (8) + warmup (order*bps) + precision(4) + shift(5) + coeffs(order*precision) + residual.
     let total_bits = 8u64
@@ -648,84 +669,107 @@ fn compute_lpc_candidate(samples: &[i32], order: usize, bps: u8) -> Option<LpcCa
     })
 }
 
-fn write_subframe(bw: &mut BitWriter, samples: &[i32], bps: u8) {
+/// How the samples of a subframe are written.
+enum Coding {
+    Constant,
+    Verbatim,
+    Fixed {
+        order: usize,
+        rice: RicePlan,
+        folded: Vec<u32>,
+    },
+    Lpc(LpcCandidate),
+}
+
+/// The way to write a subframe that takes the fewest bits, and how many those are.
+fn choose_coding(samples: &[i32], bps: u8) -> (Coding, u64) {
     let first = samples[0];
     if samples.iter().all(|&s| s == first) {
-        // CONSTANT subframe: type 000000, wasted 0
-        bw.write_bits(0x00, 8);
-        bw.write_signed(first, bps);
-        return;
+        return (Coding::Constant, 8 + u64::from(bps));
     }
 
-    let verbatim_bits = 8u64 + (samples.len() as u64) * (bps as u64);
-    let mut best_fixed: Option<(usize, RicePlan, u64, Vec<u64>)> = None;
+    let mut best = (
+        Coding::Verbatim,
+        8u64 + (samples.len() as u64) * (bps as u64),
+    );
     let max_order = 4usize.min(samples.len().saturating_sub(1));
 
+    // What the predictor of each order leaves over is the difference between neighbours in what the one before left. The
+    // samples have 25 bits at most, so there is room for four differences.
+    let mut left = samples.to_vec();
     for order in 0..=max_order {
-        let mut folded = Vec::with_capacity(samples.len() - order);
-        let mut fits_i32 = true;
-        for i in order..samples.len() {
-            let r = samples[i] as i64 - fixed_predict(samples, i, order);
-            if r < i32::MIN as i64 || r > i32::MAX as i64 {
-                fits_i32 = false;
-                break;
+        if order > 0 {
+            for at in 1..left.len() {
+                left[at - 1] = left[at] - left[at - 1];
             }
-            folded.push(fold_residual(r as i32));
+            left.pop();
         }
-        if !fits_i32 {
-            continue;
-        }
+        let folded: Vec<u32> = left.iter().map(|&r| fold_residual(r)).collect();
         if let Some(rice) = best_rice_for_residuals(&folded, samples.len(), order) {
             let total_bits = 8u64 + (order as u64) * (bps as u64) + rice.total_bits;
-            if total_bits < verbatim_bits && best_fixed.as_ref().is_none_or(|b| total_bits < b.2) {
-                best_fixed = Some((order, rice, total_bits, folded));
+            if total_bits < best.1 {
+                let coding = Coding::Fixed {
+                    order,
+                    rice,
+                    folded,
+                };
+                best = (coding, total_bits);
             }
         }
     }
 
-    let mut best_lpc: Option<LpcCandidate> = None;
+    let r = autocorrelation(samples);
     for order in 1..=4usize {
-        if let Some(cand) = compute_lpc_candidate(samples, order, bps)
-            && cand.total_bits < verbatim_bits
-            && best_lpc
-                .as_ref()
-                .is_none_or(|b| cand.total_bits < b.total_bits)
+        if let Some(cand) = compute_lpc_candidate(samples, &r, order, bps)
+            && cand.total_bits < best.1
         {
-            best_lpc = Some(cand);
+            let total_bits = cand.total_bits;
+            best = (Coding::Lpc(cand), total_bits);
         }
     }
+    best
+}
 
-    let fixed_cost = best_fixed.as_ref().map_or(u64::MAX, |b| b.2);
-    let lpc_cost = best_lpc.as_ref().map_or(u64::MAX, |b| b.total_bits);
-
-    if let Some(lpc) = best_lpc
-        && lpc_cost < fixed_cost
-    {
-        // LPC subframe: type 100000 | (order - 1), wasted 0
-        let stype = (32 + lpc.order - 1) as u64;
-        bw.write_bits(stype << 1, 8);
-        for &s in &samples[..lpc.order] {
-            bw.write_signed(s, bps);
+fn write_subframe(bw: &mut BitWriter, samples: &[i32], bps: u8, coding: &Coding) {
+    match coding {
+        Coding::Constant => {
+            // CONSTANT subframe: type 000000, wasted 0
+            bw.write_bits(0x00, 8);
+            bw.write_signed(samples[0], bps);
         }
-        bw.write_bits((lpc.precision - 1) as u64, 4);
-        bw.write_signed(lpc.shift as i32, 5);
-        for &c in &lpc.qcoeffs {
-            bw.write_signed(c, lpc.precision);
+        Coding::Lpc(lpc) => {
+            // LPC subframe: type 100000 | (order - 1), wasted 0
+            let stype = (32 + lpc.order - 1) as u64;
+            bw.write_bits(stype << 1, 8);
+            for &s in &samples[..lpc.order] {
+                bw.write_signed(s, bps);
+            }
+            bw.write_bits((lpc.precision - 1) as u64, 4);
+            bw.write_signed(lpc.shift as i32, 5);
+            for &c in &lpc.qcoeffs {
+                bw.write_signed(c, lpc.precision);
+            }
+            write_rice_residual(bw, &lpc.folded, samples.len(), lpc.order, &lpc.rice);
         }
-        write_rice_residual(bw, &lpc.folded, samples.len(), lpc.order, &lpc.rice);
-    } else if let Some((order, rice, _, folded)) = best_fixed {
-        // FIXED subframe: type 001xxx (8..=12), wasted 0
-        let stype = (8 + order) as u64;
-        bw.write_bits(stype << 1, 8);
-        for &s in &samples[..order] {
-            bw.write_signed(s, bps);
+        Coding::Fixed {
+            order,
+            rice,
+            folded,
+        } => {
+            // FIXED subframe: type 001xxx (8..=12), wasted 0
+            let stype = (8 + order) as u64;
+            bw.write_bits(stype << 1, 8);
+            for &s in &samples[..*order] {
+                bw.write_signed(s, bps);
+            }
+            write_rice_residual(bw, folded, samples.len(), *order, rice);
         }
-        write_rice_residual(bw, &folded, samples.len(), order, &rice);
-    } else {
-        // VERBATIM subframe: type 000001, wasted 0
-        bw.write_bits(0x02, 8);
-        for &s in samples {
-            bw.write_signed(s, bps);
+        Coding::Verbatim => {
+            // VERBATIM subframe: type 000001, wasted 0
+            bw.write_bits(0x02, 8);
+            for &s in samples {
+                bw.write_signed(s, bps);
+            }
         }
     }
 }
@@ -813,22 +857,24 @@ pub fn encode_stereo(
             side.push((l as i64 - r as i64) as i32);
         }
 
-        // Encode both independent L/R (ch=0x1) and mid/side (ch=0xA); pick strictly smaller per frame.
-        let mut bw_lr = BitWriter::new();
-        write_subframe(&mut bw_lr, &left, bits_per_sample);
-        write_subframe(&mut bw_lr, &right, bits_per_sample);
-        let payload_lr = bw_lr.finish();
-
-        let mut bw_ms = BitWriter::new();
-        write_subframe(&mut bw_ms, &mid, bits_per_sample);
-        write_subframe(&mut bw_ms, &side, bits_per_sample + 1);
-        let payload_ms = bw_ms.finish();
-
-        let (ch_byte, chosen_payload) = if payload_ms.len() < payload_lr.len() {
-            (0xA0u8, payload_ms) // mid/side (0b1010)
-        } else {
-            (0x10u8, payload_lr) // independent stereo (0b0001)
+        // Independent L/R (ch=0x1) or mid/side (ch=0xA): the one that takes fewer bytes, L/R if they take the same.
+        let plan = |a: &[i32], b: &[i32], b_bits| {
+            let (a, b) = (choose_coding(a, bits_per_sample), choose_coding(b, b_bits));
+            (a.0, b.0, (a.1 + b.1).div_ceil(8))
         };
+        let lr = plan(&left, &right, bits_per_sample);
+        let ms = plan(&mid, &side, bits_per_sample + 1);
+        let mut payload = BitWriter::new();
+        let ch_byte = if ms.2 < lr.2 {
+            write_subframe(&mut payload, &mid, bits_per_sample, &ms.0);
+            write_subframe(&mut payload, &side, bits_per_sample + 1, &ms.1);
+            0xA0u8 // mid/side (0b1010)
+        } else {
+            write_subframe(&mut payload, &left, bits_per_sample, &lr.0);
+            write_subframe(&mut payload, &right, bits_per_sample, &lr.1);
+            0x10u8 // independent stereo (0b0001)
+        };
+        let chosen_payload = payload.finish();
 
         let mut header = Vec::with_capacity(16);
         // Sync 0x3FFE, reserved 0, fixed blocking 0 -> 0xFF 0xF8

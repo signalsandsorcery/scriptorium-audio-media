@@ -2,6 +2,13 @@
 
 Scriptorium is pre-1.0: a minor release may change the public API. Each such change is listed here.
 
+## Unreleased
+
+### Changed
+
+- `scriptorium-flac`: `encode_stereo` is about eight times as fast, and gives the same bytes. It sums the residuals once for
+  all Rice parameters and partitions, and writes only the coding that it chose.
+
 ## 0.3.0 (2026-12-24)
 
 ### Added
