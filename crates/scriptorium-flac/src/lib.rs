@@ -131,13 +131,17 @@ const CRC8: [u8; 256] = {
     table
 };
 
-const CRC16: [u16; 256] = {
-    let mut table = [0u16; 256];
+/// The CRC-16 of each byte with 0 to 7 zero bytes after it.
+const CRC16: [[u16; 256]; 8] = {
+    let mut table = [[0u16; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = (i as u16) << 8;
         let mut bit = 0;
-        while bit < 8 {
+        while bit < 64 {
+            if bit % 8 == 0 && bit > 0 {
+                table[bit / 8 - 1][i] = crc;
+            }
             crc = if crc & 0x8000 != 0 {
                 (crc << 1) ^ 0x8005
             } else {
@@ -145,7 +149,7 @@ const CRC16: [u16; 256] = {
             };
             bit += 1;
         }
-        table[i] = crc;
+        table[7][i] = crc;
         i += 1;
     }
     table
@@ -158,8 +162,17 @@ pub fn crc8(data: &[u8]) -> u8 {
 
 /// CRC-16 (polynomial 0x8005, init 0x0000) used in FLAC frame footers.
 pub fn crc16(data: &[u8]) -> u16 {
-    data.iter().fold(0, |crc, &b| {
-        (crc << 8) ^ CRC16[usize::from((crc >> 8) as u8 ^ b)]
+    // Eight bytes at a time: what each of them adds does not depend on the others.
+    let (eights, rest) = data.as_chunks::<8>();
+    let crc = eights.iter().fold(0u16, |crc, eight| {
+        let mut eight = *eight;
+        eight[0] ^= (crc >> 8) as u8;
+        eight[1] ^= crc as u8;
+        let parts = eight.iter().zip(CRC16.iter().rev());
+        parts.fold(0, |sum, (&byte, table)| sum ^ table[usize::from(byte)])
+    });
+    rest.iter().fold(crc, |crc, &b| {
+        (crc << 8) ^ CRC16[0][usize::from((crc >> 8) as u8 ^ b)]
     })
 }
 
@@ -297,6 +310,21 @@ impl<'a> BitReader<'a> {
                 return Err(FlacError::BadSubframe("unary runaway"));
             }
         }
+    }
+
+    /// A Rice code of parameter `k`, at most 30: the folded residual.
+    #[inline]
+    fn read_rice(&mut self, k: u8) -> Result<u32, FlacError> {
+        let word = self.peek();
+        let zeros = word.leading_zeros();
+        // Nearly every code is in the bits that are sure to be there.
+        if zeros + 1 + u32::from(k) <= 57 {
+            self.skip(zeros + 1 + u32::from(k))?;
+            let low = (word << (zeros + 1)) >> 1 >> (63 - k);
+            return Ok((zeros << k) | low as u32);
+        }
+        let high = self.read_unary()?;
+        Ok((high << k) | self.read_bits(k)? as u32)
     }
 
     fn align_byte(&mut self) {
@@ -1051,12 +1079,7 @@ fn decode_rice_residual(
         } else {
             let k = param as u8;
             for _ in 0..count {
-                let q = br.read_unary()?;
-                let rem = if k == 0 { 0 } else { br.read_bits(k)? as u32 };
-                let shifted_q = q
-                    .checked_shl(k as u32)
-                    .ok_or(FlacError::BadSubframe("rice quotient shift overflow"))?;
-                let folded = shifted_q | rem;
+                let folded = br.read_rice(k)?;
                 let val = if folded & 1 == 0 {
                     (folded >> 1) as i32
                 } else {
@@ -1067,6 +1090,22 @@ fn decode_rice_residual(
         }
     }
     Ok(())
+}
+
+/// Turns residuals into samples. The first `N` are samples already. `coeffs` begins with that of the sample just before.
+#[inline]
+fn restore<const N: usize>(samples: &mut [i32], coeffs: &[i32; N], shift: i32) {
+    let Some((first, rest)) = samples.split_first_chunk_mut::<N>() else {
+        return;
+    };
+    // The last samples, the newest first.
+    let mut before: [i64; N] = std::array::from_fn(|at| i64::from(first[N - 1 - at]));
+    for sample in rest {
+        let sum: i64 = (0..N).map(|at| i64::from(coeffs[at]) * before[at]).sum();
+        *sample = (i64::from(*sample) + (sum >> shift)) as i32;
+        before.copy_within(..N - 1, 1);
+        before[0] = i64::from(*sample);
+    }
 }
 
 fn decode_subframe(
@@ -1110,20 +1149,12 @@ fn decode_subframe(
             samples.push(br.read_signed(eff_bps)?);
         }
         decode_rice_residual(br, block_size, &mut samples)?;
-        for i in order..block_size {
-            let pred: i64 = match order {
-                0 => 0,
-                1 => samples[i - 1] as i64,
-                2 => 2 * samples[i - 1] as i64 - samples[i - 2] as i64,
-                3 => 3 * samples[i - 1] as i64 - 3 * samples[i - 2] as i64 + samples[i - 3] as i64,
-                4 => {
-                    4 * samples[i - 1] as i64 - 6 * samples[i - 2] as i64
-                        + 4 * samples[i - 3] as i64
-                        - samples[i - 4] as i64
-                }
-                _ => unreachable!(),
-            };
-            samples[i] = (samples[i] as i64 + pred) as i32;
+        match order {
+            1 => restore(&mut samples, &[1], 0),
+            2 => restore(&mut samples, &[2, -1], 0),
+            3 => restore(&mut samples, &[3, -3, 1], 0),
+            4 => restore(&mut samples, &[4, -6, 4, -1], 0),
+            _ => {}
         }
     } else if (32..=63).contains(&stype) {
         // LPC order 1..=32 (RFC 9639 §9.2.6)
@@ -1148,12 +1179,22 @@ fn decode_subframe(
             coeffs.push(br.read_signed(prec)?);
         }
         decode_rice_residual(br, block_size, &mut samples)?;
-        for i in order..block_size {
-            let mut sum: i64 = 0;
-            for (j, &c) in coeffs.iter().enumerate() {
-                sum += (c as i64) * (samples[i - j - 1] as i64);
+        // The lengths that encoders use most have a loop of their own, which the compiler unrolls.
+        match *coeffs {
+            [a] => restore(&mut samples, &[a], shift),
+            [a, b] => restore(&mut samples, &[a, b], shift),
+            [a, b, c] => restore(&mut samples, &[a, b, c], shift),
+            [a, b, c, d] => restore(&mut samples, &[a, b, c, d], shift),
+            _ => {
+                for i in order..block_size {
+                    let before = samples[i - order..i].iter().rev();
+                    let sum: i64 = before
+                        .zip(&coeffs)
+                        .map(|(&s, &c)| i64::from(c) * i64::from(s))
+                        .sum();
+                    samples[i] = (i64::from(samples[i]) + (sum >> shift)) as i32;
+                }
             }
-            samples[i] = (samples[i] as i64 + (sum >> shift)) as i32;
         }
     } else {
         return Err(FlacError::BadSubframe("unsupported subframe type"));
@@ -1179,6 +1220,17 @@ struct Frame {
     channels: Vec<Vec<i32>>,
 }
 
+impl Frame {
+    fn stereo(&self) -> Result<(&[i32], &[i32]), FlacError> {
+        match &self.channels[..] {
+            [left, right] => Ok((left, right)),
+            _ => Err(FlacError::UnsupportedFormat(
+                "unsupported channel assignment",
+            )),
+        }
+    }
+}
+
 /// A stereo frame as `(number, samples, bytes, interleaved)`.
 fn decode_frame_at(
     bytes: &[u8],
@@ -1186,11 +1238,7 @@ fn decode_frame_at(
     start: usize,
 ) -> Result<(u64, u32, usize, Vec<i32>), FlacError> {
     let frame = read_frame(bytes, info, start)?;
-    let [left, right] = &frame.channels[..] else {
-        return Err(FlacError::UnsupportedFormat(
-            "unsupported channel assignment",
-        ));
-    };
+    let (left, right) = frame.stereo()?;
     let interleaved = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
     Ok((frame.number, frame.len, frame.byte_len, interleaved))
 }
@@ -1504,15 +1552,21 @@ pub fn decode_stereo_16(bytes: &[u8], max_frames: u64) -> Result<Decoded16, Flac
     let mut at = audio_offset;
     while at < bytes.len() {
         frame_starts.push((at, samples.len() as u64 / 2));
-        let (_, _, len, pcm) = decode_frame_at(bytes, &info, at)?;
-        if (samples.len() + pcm.len()) as u64 / 2 > max_frames {
+        let frame = read_frame(bytes, &info, at)?;
+        let (left, right) = frame.stereo()?;
+        if samples.len() as u64 / 2 + left.len() as u64 > max_frames {
             return Err(FlacError::LengthMismatch);
         }
-        samples.reserve(pcm.len());
-        for value in pcm {
-            samples.push(i16::try_from(value).map_err(|_| FlacError::SampleRange)?);
+        let mut fits = true;
+        samples.extend(left.iter().zip(right).flat_map(|(&l, &r)| {
+            let both = [l as i16, r as i16];
+            fits &= i32::from(both[0]) == l && i32::from(both[1]) == r;
+            both
+        }));
+        if !fits {
+            return Err(FlacError::SampleRange);
         }
-        at += len;
+        at += frame.byte_len;
     }
     Ok(Decoded16 {
         info,
@@ -1639,6 +1693,35 @@ mod tests {
         let pcm = [1, -2, 32_767, -32_768];
         assert_eq!(sum(&pcm, 16), "1ac15893a0a9ce98101edf2d96b64ab5");
         assert_eq!(sum(&pcm, 24), "27b53d535f8a22ca8ab186ac6d068e1c");
+    }
+
+    /// A quiet sound with loud samples in it has codes of every length, also just over what is read in one go.
+    #[test]
+    fn codes_of_every_length_are_read_back() {
+        let sound: Vec<i32> = (0..40_000)
+            .map(|at| {
+                let quiet = (at * at / 7) % 9 - 4;
+                if at % 23 == 0 { at / 23 % 900 } else { quiet }
+            })
+            .collect();
+        let flac = encode_stereo(&sound, 48_000, 16, 4096).unwrap();
+        let read = decode_stereo_16(&flac, u64::MAX).unwrap();
+        assert!(read.samples.iter().map(|&s| i32::from(s)).eq(sound));
+    }
+
+    #[test]
+    fn eight_bytes_at_a_time_give_the_same_crc_as_one() {
+        let data: Vec<u8> = (0..100u32).map(|i| ((i * i * 37) >> 3) as u8).collect();
+        for from in 0..9 {
+            for to in from..data.len() {
+                let one = data[from..to].iter().fold(0u16, |crc, &b| {
+                    (0..8).fold(crc ^ u16::from(b) << 8, |crc, _| {
+                        (crc << 1) ^ if crc >> 15 == 1 { 0x8005 } else { 0 }
+                    })
+                });
+                assert_eq!(crc16(&data[from..to]), one, "{from}..{to}");
+            }
+        }
     }
 
     #[test]
