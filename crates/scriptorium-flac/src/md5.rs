@@ -19,37 +19,56 @@ const K: [u32; 64] = [
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
-fn block(state: &mut [u32; 4], bytes: &[u8]) {
+fn block(state: &mut [u32; 4], bytes: &[u8; 64]) {
     let mut words = [0u32; 16];
     for (word, four) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+        *word = u32::from_le_bytes(*four);
     }
-    let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
-        let (mix, at) = match i / 16 {
-            0 => ((b & c) | (!b & d), i),
-            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            2 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
-        };
-        let sum = a
-            .wrapping_add(mix)
-            .wrapping_add(K[i])
-            .wrapping_add(words[at]);
-        a = d;
-        d = c;
-        c = b;
-        b = b.wrapping_add(sum.rotate_left(SHIFT[i / 16][i % 4]));
-    }
-    for (total, part) in state.iter_mut().zip([a, b, c, d]) {
+    let mut now = *state;
+    round::<0>(&mut now, &words, |b, c, d| (b & c) | (!b & d), |i| i);
+    round::<1>(
+        &mut now,
+        &words,
+        |b, c, d| (d & b) | (!d & c),
+        |i| 5 * i + 1,
+    );
+    round::<2>(&mut now, &words, |b, c, d| b ^ c ^ d, |i| 3 * i + 5);
+    round::<3>(&mut now, &words, |b, c, d| c ^ (b | !d), |i| 7 * i);
+    for (total, part) in state.iter_mut().zip(now) {
         *total = total.wrapping_add(part);
     }
 }
 
+/// One of the four rounds: how it mixes, and which word each step takes. A loop for each, so that nothing is decided in it.
+#[inline(always)]
+fn round<const R: usize>(
+    state: &mut [u32; 4],
+    words: &[u32; 16],
+    mix: impl Fn(u32, u32, u32) -> u32,
+    word: impl Fn(usize) -> usize,
+) {
+    let [mut a, mut b, mut c, mut d] = *state;
+    for i in 0..16 {
+        let sum = a
+            .wrapping_add(mix(b, c, d))
+            .wrapping_add(K[16 * R + i])
+            .wrapping_add(words[word(i) % 16]);
+        (a, d, c) = (d, c, b);
+        b = b.wrapping_add(sum.rotate_left(SHIFT[R][i % 4]));
+    }
+    *state = [a, b, c, d];
+}
+
+const START: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+
 fn digest(bytes: impl Iterator<Item = u8>) -> [u8; 16] {
-    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    finish(START, 0, bytes)
+}
+
+/// The digest of what `state` has taken in, which is `total` bytes in whole blocks, and then `bytes`.
+fn finish(mut state: [u32; 4], mut total: u64, bytes: impl Iterator<Item = u8>) -> [u8; 16] {
     let mut buffer = [0u8; 64];
-    let (mut held, mut total) = (0usize, 0u64);
+    let mut held = 0usize;
     for byte in bytes {
         buffer[held] = byte;
         held += 1;
@@ -76,7 +95,17 @@ fn digest(bytes: impl Iterator<Item = u8>) -> [u8; 16] {
 
 /// The MD5 of samples as FLAC defines it: interleaved, little-endian.
 pub(crate) fn of_samples(samples: &[i16]) -> [u8; 16] {
-    digest(samples.iter().flat_map(|sample| sample.to_le_bytes()))
+    let (blocks, rest) = samples.as_chunks::<32>();
+    let mut state = START;
+    let mut buffer = [0u8; 64];
+    for samples in blocks {
+        for (two, sample) in buffer.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+            *two = sample.to_le_bytes();
+        }
+        block(&mut state, &buffer);
+    }
+    let rest = rest.iter().flat_map(|sample| sample.to_le_bytes());
+    finish(state, blocks.len() as u64 * 64, rest)
 }
 
 /// The same for samples of 16 or 24 bits in wider numbers: each counts with the bytes it needs.

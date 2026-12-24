@@ -8,6 +8,8 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 - `scriptorium-flac`: `encode_stereo` is about eight times as fast, and gives the same bytes. It sums the residuals once for
   all Rice parameters and partitions, and writes only the coding that it chose.
+- `scriptorium-flac`: reading a 16-bit file, its MD5 included, takes about two thirds of the time. What is read and what is
+  refused is the same.
 
 ## 0.3.0 (2026-12-24)
 
