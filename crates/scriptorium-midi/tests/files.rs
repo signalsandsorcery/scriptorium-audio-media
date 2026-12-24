@@ -271,6 +271,15 @@ fn a_damaged_file_says_where() {
         read(&more).unwrap_err().to_string(),
         "the file ends too early (at byte 34)"
     );
+    // What is no part of a MIDI file may follow only when every track is there. This one says two and has one: the second
+    // could have been in what is left.
+    let mut short = file(1, &[end]);
+    short[11] = 2;
+    let at = short.len() + 8;
+    short.extend([0xEE; 10]);
+    assert_eq!(read(&short), Err(ReadError { at, why }));
+    short[11] = 1;
+    assert_eq!(read(&short).unwrap().skipped.bytes, 10);
     // The refusal that a file of a real program is most likely to meet says what such a program does.
     let text = with_end(&[0, 0x90, 60, 1, 0, 0xFF, 1, 0, 0, 60, 0])
         .unwrap_err()
