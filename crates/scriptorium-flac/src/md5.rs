@@ -79,6 +79,16 @@ pub(crate) fn of_samples(samples: &[i16]) -> [u8; 16] {
     digest(samples.iter().flat_map(|sample| sample.to_le_bytes()))
 }
 
+/// The same for samples of 16 or 24 bits in wider numbers: each counts with the bytes it needs.
+pub(crate) fn of_wide_samples(samples: &[i32], bits: u8) -> [u8; 16] {
+    let bytes = usize::from(bits.div_ceil(8));
+    digest(
+        samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes().into_iter().take(bytes)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::digest;

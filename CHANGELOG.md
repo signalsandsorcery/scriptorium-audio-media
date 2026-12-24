@@ -30,6 +30,8 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ### Fixed
 
+- `scriptorium-flac`: `encode_stereo` writes the MD5 of the samples, as its readme says. It left it at zero, so
+  `Decoded16::verify` refused every stream that this crate had written. The audio's bytes are the same as before.
 - `scriptorium-flac`: a damaged stream could make the decoder panic, if its residual was cut into more partitions than the
   block has room for. It is now refused with `FLAC_BAD_SUBFRAME`.
 - `scriptorium-codec`: `decode_qoa` reserved memory by what the header says. It now asks for no more than the file can

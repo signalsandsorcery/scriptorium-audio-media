@@ -755,7 +755,7 @@ pub fn is_silent_tail(interleaved: &[i32], channels: usize, bits_per_sample: u8)
     db < -80.0
 }
 
-/// Encode interleaved 16-bit or 24-bit signed stereo PCM samples into an RFC 9639 FLAC stream.
+/// Encode interleaved 16-bit or 24-bit signed stereo PCM samples into an RFC 9639 FLAC stream, with their MD5.
 pub fn encode_stereo(
     interleaved: &[i32],
     sample_rate: u32,
@@ -886,7 +886,7 @@ pub fn encode_stereo(
         | ((((bits_per_sample as u64) - 1) & 0x1F) << 36)
         | (total_samples & ((1u64 << 36) - 1));
     out.extend_from_slice(&packed.to_be_bytes());
-    out.extend_from_slice(&[0u8; 16]); // MD5 (optional per RFC 9639)
+    out.extend_from_slice(&md5::of_wide_samples(interleaved, bits_per_sample));
     out.extend_from_slice(&frames_bytes);
     Ok(out)
 }
@@ -1567,15 +1567,10 @@ mod tests {
             pcm
         );
         assert_eq!(decoded.frame_starts[1].1, 1024);
-        assert_eq!(
-            decoded.verify(),
-            Err(FlacError::Md5Mismatch),
-            "the encoder writes no MD5"
-        );
-        let sum = md5::of_samples(&decoded.samples);
-        stream[26..42].copy_from_slice(&sum);
+        assert_eq!(decoded.verify(), Ok(()), "the encoder's own MD5");
+        stream[41] ^= 1;
         decoded = decode_stereo_16(&stream, 4500).unwrap();
-        assert_eq!(decoded.verify(), Ok(()));
+        assert_eq!(decoded.verify(), Err(FlacError::Md5Mismatch));
         assert_eq!(
             decode_stereo_16(&stream, 4499),
             Err(FlacError::LengthMismatch)
@@ -1585,6 +1580,19 @@ mod tests {
             decode_stereo_16(&stream[..cut], 4500).unwrap().verify(),
             Err(FlacError::LengthMismatch)
         );
+    }
+
+    /// The sums are Python's hashlib's over the same samples as little-endian numbers of 2 and of 3 bytes.
+    #[test]
+    fn the_md5_counts_each_sample_with_its_own_bytes() {
+        let sum = |pcm: &[i32], bits| {
+            let stream = encode_stereo(pcm, 48_000, bits, 16).unwrap();
+            let hex = parse_stream_info(&stream).unwrap().0.md5;
+            hex.map(|byte| format!("{byte:02x}")).concat()
+        };
+        let pcm = [1, -2, 32_767, -32_768];
+        assert_eq!(sum(&pcm, 16), "1ac15893a0a9ce98101edf2d96b64ab5");
+        assert_eq!(sum(&pcm, 24), "27b53d535f8a22ca8ab186ac6d068e1c");
     }
 
     #[test]
