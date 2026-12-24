@@ -13,16 +13,16 @@ the open-source audio components its apps are built from, and it works on its ow
 
 ## Start
 
-You need [Rust](https://rustup.rs) 1.99.1 or later. On a new Linux machine, also install a C linker (`sudo apt install
-build-essential` on Ubuntu). Then, in your project's folder (`cargo new my-app` makes one):
+You need [Rust](https://rustup.rs) 1.99.1 or later. On Windows, its installer also offers the C++ build tools that it needs. On a new Linux
+machine, also install a C linker (`sudo apt install build-essential` on Ubuntu). Then, in your project's folder (`cargo new my-app` makes one):
 
 ```sh
-cargo add scriptorium-codec --git https://github.com/signalsandsorcery/scriptorium-audio-media
+cargo add scriptorium-codec
 ```
 
-Releases of `scriptorium-codec` are on [crates.io](https://crates.io/crates/scriptorium-codec): `cargo add scriptorium-codec`. The other crates of this
-workspace are not published yet. This page describes the main branch, which can be ahead of the
-published version.
+[`scriptorium-codec`](https://crates.io/crates/scriptorium-codec) is on crates.io, and from 0.3.0 also `scriptorium-flac` and `scriptorium-midi`. The other crates are
+added from this repository, as their sections say. This page describes the main branch: "from 0.3.0" marks what version 0.1.0
+of the codec does not have.
 
 Each example below is a whole `src/main.rs`.
 
@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 From a clone, `cargo run -p scriptorium-codec --example wav_info -- song.wav` describes any WAV or AIFF file you have.
 
-To draw a file's wave, `extend_outline` gives the lowest and highest sample of each stretch, piece by piece as the file is read.
+To draw a file's wave, `extend_outline` (from 0.3.0) gives the lowest and highest sample of each stretch, piece by piece as the file is read.
 
 `scriptorium-codec` works on bytes and samples. It opens no files and starts no threads, so it also works in a web page.
 It has no dependencies and no unsafe code. For files too large for memory, use `parse_header` with `DataDecoder`.
@@ -243,7 +243,7 @@ seconds, every sample correct. The system calls for macOS and Windows have only 
 | WAV, RF64, BW64 | 8, 16, 24 and 32-bit integer; 32 and 64-bit float |
 | AIFF | 1 to 32-bit integer |
 | AIFF-C | The same, in either byte order; 32 and 64-bit float |
-| FLAC, with the feature `flac` | 4 to 24-bit integer |
+| FLAC, with the feature `flac` (from 0.3.0) | 4 to 24-bit integer |
 
 - **1 to 8 channels,** at 1 Hz to 1.536 MHz.
 - **Exact:** integers up to 24 bits and 32-bit floats convert without rounding. NaN and infinity become 0 and are counted.
@@ -253,7 +253,7 @@ seconds, every sample correct. The system calls for macOS and Windows have only 
   either. `decode` takes WAV and AIFF; `flac::is_flac` tells a FLAC file by its first bytes, and
   `flac::FlacReader` and `flac::decode_flac` read it. A damaged file gives what comes before the damage, and then the reason.
 - **Not supported:** ADPCM, A-law, μ-law and MP3, 32-bit FLAC, and tags or other metadata.
-  [`scriptorium-flac`](crates/scriptorium-flac/README.md) writes 16 and 24-bit stereo FLAC, and `scriptorium_codec::qoa` reads
+  [`scriptorium-flac`](crates/scriptorium-flac/README.md) writes 16 and 24-bit stereo FLAC, and `scriptorium_codec::qoa` (from 0.3.0) reads
   and writes QOA.
 
 [`scriptorium-midi`](crates/scriptorium-midi/README.md) reads and writes standard MIDI files: notes, tempo, meter and controllers.
