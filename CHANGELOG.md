@@ -10,6 +10,11 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 - `examples/record-device`: a program that records an input device through Aethergate, with lost input as silence in its
   place.
 
+### Fixed
+
+- `scriptorium-flac`: a damaged stream could make the decoder panic, if its residual was cut into more partitions than the
+  block has room for. It is now refused with `FLAC_BAD_SUBFRAME`.
+
 ### Changed
 
 - `scriptorium-cache`: `drain_coalesced_requests` hands each request out once. Before, every call returned the same ranges

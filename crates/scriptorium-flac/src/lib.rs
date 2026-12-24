@@ -964,30 +964,26 @@ fn decode_rice_residual(
     let p_order = br.read_bits(4)?;
     let parts = 1usize << p_order;
     let part_size = n / parts;
-    let mut produced = 0usize;
+    // The partitions must fill the block: each has the same length, the first one with the warm-up samples in it.
+    if part_size * parts != n || part_size < out.len() {
+        return Err(FlacError::BadSubframe("partitions do not fill the block"));
+    }
     for p in 0..parts {
         let param = br.read_bits(param_bits)?;
         let count = if p == 0 {
-            part_size.saturating_sub(out.len())
+            part_size - out.len()
         } else {
             part_size
         };
         if param == esc_param {
             let bits = br.read_bits(5)? as u8;
             for _ in 0..count {
-                if produced >= n {
-                    break;
-                }
                 let r = if bits == 0 { 0 } else { br.read_signed(bits)? };
                 out.push(r);
-                produced += 1;
             }
         } else {
             let k = param as u8;
             for _ in 0..count {
-                if produced >= n {
-                    break;
-                }
                 let q = br.read_unary()?;
                 let rem = if k == 0 { 0 } else { br.read_bits(k)? as u32 };
                 let shifted_q = q
@@ -1000,7 +996,6 @@ fn decode_rice_residual(
                     -((folded >> 1) as i32) - 1
                 };
                 out.push(val);
-                produced += 1;
             }
         }
     }
