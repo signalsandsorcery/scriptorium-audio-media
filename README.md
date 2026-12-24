@@ -20,6 +20,10 @@ build-essential` on Ubuntu). Then, in your project's folder (`cargo new my-app` 
 cargo add scriptorium-codec --git https://github.com/signalsandsorcery/scriptorium-audio-media
 ```
 
+Releases of `scriptorium-codec` are on [crates.io](https://crates.io/crates/scriptorium-codec): `cargo add scriptorium-codec`. The other crates of this
+workspace are not published yet. This page describes the main branch, which can be ahead of the
+published version.
+
 Each example below is a whole `src/main.rs`.
 
 ## Write a WAV file
@@ -242,7 +246,9 @@ seconds, every sample correct. The system calls for macOS and Windows have only 
 - **Exact:** integers up to 24 bits and 32-bit floats convert without rounding. NaN and infinity become 0 and are counted.
 - **Damaged files:** a cut-off file gives the whole frames it still has, with a note in the header. Anything it can't
   understand is refused with a reason.
-- **Not supported:** compressed formats such as ADPCM, A-law, μ-law, MP3 and FLAC, and tags or other metadata.
+- **Not supported by this reader:** compressed formats such as ADPCM, A-law, μ-law, MP3 and FLAC, and tags or other metadata.
+  [`scriptorium-flac`](crates/scriptorium-flac/README.md) reads and writes 16 and 24-bit stereo FLAC, and `scriptorium_codec::qoa`
+  reads and writes QOA.
 
 ## Tested
 
