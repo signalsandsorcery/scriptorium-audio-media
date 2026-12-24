@@ -1475,7 +1475,7 @@ impl<B: AsRef<[u8]>> Reader<B> {
     }
 
     /// The next frame's samples, a list for each channel. `None` at the end: after as many samples as the header names,
-    /// or at the end of the bytes if it names none.
+    /// or at the end of the bytes if it names none. Every sample is within the stream's depth.
     ///
     /// After an error nothing more can be read, and what came before it is good.
     pub fn next_frame(&mut self) -> Result<Option<Vec<Vec<i32>>>, FlacError> {
@@ -1498,6 +1498,14 @@ impl<B: AsRef<[u8]>> Reader<B> {
                 expected,
                 got: frame.number,
             });
+        }
+        // A stream made by hand can hold samples that no depth has: as `f32` they would be thousands of times too loud.
+        let half = 1i32 << (self.info.bits_per_sample - 1);
+        for channel in &frame.channels {
+            let outside = |all, s: &i32| all | (*s < -half) | (*s >= half);
+            if channel.iter().fold(false, outside) {
+                return Err(FlacError::SampleRange);
+            }
         }
         self.at += frame.byte_len;
         self.frames += 1;
