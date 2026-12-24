@@ -149,6 +149,22 @@ fn recover_when_free(folder: &Path) -> Vec<Found> {
     }
 }
 
+/// Keeps everybody else from claiming a file.
+#[cfg(not(windows))]
+fn hold(path: &Path) -> File {
+    let file = File::open(path).expect("open");
+    file.lock().expect("lock");
+    file
+}
+
+/// As above. Here a file is held by not sharing it: one that is only locked can still be opened.
+#[cfg(windows)]
+fn hold(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = File::options();
+    options.read(true).share_mode(0).open(path).expect("open")
+}
+
 /// Every second round a stranger holds the files for a moment. That happens by itself where a program is started: until
 /// it runs, it has a copy of every open file, and of its lock.
 #[test]
@@ -165,11 +181,7 @@ fn racing_recoveries_finish_a_take_once() {
         let stranger: Vec<File> = fs::read_dir(&folder)
             .expect("list")
             .filter(|_| round % 2 == 1)
-            .map(|file| {
-                let file = File::open(file.expect("a file").path()).expect("open");
-                file.lock().expect("lock");
-                file
-            })
+            .map(|file| hold(&file.expect("a file").path()))
             .collect();
         let racers: Vec<_> = (0..4)
             .map(|_| {
