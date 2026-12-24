@@ -16,5 +16,5 @@ Reads FLAC (RFC 9639) of 1 to 8 channels and 4 to 24 bits, and writes 16 and 24-
 Every CRC is checked. Damaged input gives a `FlacError` with a stable `code()` and never a panic.
 
 - **License:** MIT
-- **Status:** not on crates.io yet. `Reader` alone takes other streams than 16 and 24-bit stereo. 32-bit samples are not
+- **Status:** new (0.3.0). `Reader` alone takes other streams than 16 and 24-bit stereo. 32-bit samples are not
   supported. `Reader` does not compare the MD5.
