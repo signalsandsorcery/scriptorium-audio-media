@@ -5,6 +5,13 @@
 //!
 //! The plain ring changed how samples are stored, not what is heard, so any
 //! difference is a bug in the new storage or in the steady-state shortcut.
+//!
+//! One difference is meant. Since 0.1 several places that are prepared together
+//! are loaded in turns: the urgency of a place that can wait was always `LATER`,
+//! and now it grows by a thousandth of the seconds loaded. So before the two are
+//! compared, an urgency from `LATER` up to `LATER` plus a thousandth of a lane's
+//! seconds counts as `LATER`, on both sides. Nothing else is let through: a
+//! playing stream's urgency is its loaded seconds, at most 0.4 here.
 
 use scriptorium_stream as new;
 use scriptorium_stream_v01 as old;
@@ -105,6 +112,18 @@ struct Case {
     start: u64,
 }
 
+/// The urgency of work that can wait, as in the crate.
+const LATER: f64 = 5.0;
+
+/// `urgency` as 0.1 gave it, for a stream whose lanes are `seconds` long.
+fn as_in_0_1(urgency: f64, seconds: f64) -> f64 {
+    if (LATER..=LATER + seconds / 1_000.0).contains(&urgency) {
+        LATER
+    } else {
+        urgency
+    }
+}
+
 macro_rules! run {
     ($m:ident, $case:expr, $ops:expr) => {{
         let case: Case = $case;
@@ -156,7 +175,11 @@ macro_rules! run {
                     match *op {
                         Op::Fill(k) => {
                             for _ in 0..k {
-                                trace.push(format!("fill {:?}", feeder.fill()));
+                                let filled = feeder.fill().map(|need| $m::Need {
+                                    urgency: as_in_0_1(need.urgency, case.seconds),
+                                    ..need
+                                });
+                                trace.push(format!("fill {filled:?}"));
                             }
                         }
                         Op::Read(n) => {
