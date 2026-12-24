@@ -14,6 +14,11 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 - `scriptorium-flac`: reading a 16-bit file, its MD5 included, takes about two thirds of the time. What is read and what is
   refused is the same.
 
+### Fixed
+
+- `scriptorium-flac`: `Reader` refuses a stream whose samples go beyond its depth, with `FlacError::SampleRange`. No encoder
+  writes one, but one made by hand came out of `scriptorium-codec` far louder than full scale.
+
 ## 0.3.0 (2026-12-24)
 
 ### Added

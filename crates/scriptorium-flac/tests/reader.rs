@@ -137,6 +137,43 @@ fn a_stream_with_a_hole_or_a_missing_end_says_so_after_what_is_good() {
     assert_eq!(reader.next_frame(), Err(FlacError::Truncated));
 }
 
+/// One mono frame of 4,096 samples, 16 bits deep. Each sample is `factor` times the one before it.
+fn growing(first: i32, factor: u32) -> Vec<u8> {
+    let mut out = by_hand(16, 1, 4_096, false, &[]);
+    let start = out.len();
+    out.extend([0xFF, 0xF8, 0x70, 0, 0, 0x0F, 0xFF]);
+    out.push(crc8(&out[start..]));
+    let mut bits = Vec::new();
+    // Prediction from one sample; the first sample; 15-bit factors, no shift; one partition of residuals, all 0.
+    for (value, len) in [
+        (0b0100_0000, 8),
+        (first as u32, 16),
+        (14, 4),
+        (0, 5),
+        (factor, 15),
+        (0, 6),
+        (15, 4),
+        (0, 5),
+    ] {
+        bits.extend((0..len).rev().map(|bit| value >> bit & 1 == 1));
+    }
+    for eight in bits.chunks(8) {
+        let bit = |(n, on): (usize, &bool)| u8::from(*on) << (7 - n);
+        out.push(eight.iter().enumerate().map(bit).sum());
+    }
+    let crc = crc16(&out[start..]);
+    out.extend(crc.to_be_bytes());
+    out
+}
+
+#[test]
+fn samples_beyond_the_depth_are_refused() {
+    assert_eq!(read(&growing(-32_768, 1)), Ok(vec![vec![-32_768; 4_096]]));
+    assert_eq!(read(&growing(32_767, 1)), Ok(vec![vec![32_767; 4_096]]));
+    assert_eq!(read(&growing(1, 2)), Err(FlacError::SampleRange));
+    assert_eq!(read(&growing(-1, 16_383)), Err(FlacError::SampleRange));
+}
+
 #[test]
 fn a_damaged_byte_never_panics() {
     // The last frame, which is short, behind the header.
