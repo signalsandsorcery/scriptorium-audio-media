@@ -3,6 +3,8 @@
 //! [`decode`] takes a whole file in memory. For larger files, [`parse_header`] finds the sound data, then
 //! [`DataDecoder`] (pieces of any size) or [`decode_frames`] (whole frames) converts it.
 //!
+//! [`extend_outline`] is for drawing the wave: the lowest and highest sample of each stretch.
+//!
 //! [`encode_wav`] makes a whole WAV file in memory, and [`WavStream`] writes one as it grows.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -10,8 +12,10 @@
 use std::fmt;
 use std::io::ErrorKind;
 
+mod outline;
 pub mod qoa;
 mod wav_write;
+pub use outline::extend_outline;
 pub use wav_write::{EncodeError, SampleFormat, WavHeader, WavStream, encode_wav};
 
 /// The most channels a file may have.
