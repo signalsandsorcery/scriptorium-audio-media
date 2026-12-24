@@ -5,6 +5,8 @@
 //!
 //! [`extend_outline`] is for drawing the wave: the lowest and highest sample of each stretch.
 //!
+//! With the feature `flac`, the module `flac` reads FLAC files.
+//!
 //! [`encode_wav`] makes a whole WAV file in memory, and [`WavStream`] writes one as it grows.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -12,6 +14,8 @@
 use std::fmt;
 use std::io::ErrorKind;
 
+#[cfg(feature = "flac")]
+pub mod flac;
 mod outline;
 pub mod qoa;
 mod wav_write;

@@ -7,8 +7,19 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 ### Added
 
 - `scriptorium-codec`: `extend_outline`, the lowest and highest sample of each stretch of a file, for drawing its wave.
+- `scriptorium-codec`: the feature `flac`, off by default. Its module `flac` reads FLAC files into `f32` samples, piece by
+  piece or whole, with the decoder of `scriptorium-flac`.
+- `scriptorium-flac`: `Reader` reads a stream frame by frame, with 1 to 8 channels of 4 to 24 bits and blocks of any length.
+  Before, only 16 and 24-bit stereo could be read.
 - `examples/record-device`: a program that records an input device through Aethergate, with lost input as silence in its
   place.
+
+### Fixed
+
+- `scriptorium-flac`: a damaged stream could make the decoder panic, if its residual was cut into more partitions than the
+  block has room for. It is now refused with `FLAC_BAD_SUBFRAME`.
+- `scriptorium-codec`: `decode_qoa` reserved memory by what the header says. It now asks for no more than the file can
+  hold.
 
 ### Changed
 
