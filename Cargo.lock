@@ -157,6 +157,10 @@ name = "scriptorium-flac"
 version = "0.3.0"
 
 [[package]]
+name = "scriptorium-midi"
+version = "0.3.0"
+
+[[package]]
 name = "scriptorium-record"
 version = "0.3.0"
 dependencies = [

@@ -6,6 +6,8 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ### Added
 
+- `scriptorium-midi`, a new crate: standard MIDI files of type 0 and 1, read and written. Notes, tempo, meter, track names,
+  controllers and pitch bend in whole ticks. What it does not keep is counted.
 - `scriptorium-codec`: `extend_outline`, the lowest and highest sample of each stretch of a file, for drawing its wave.
 - `scriptorium-codec`: the feature `flac`, off by default. Its module `flac` reads FLAC files into `f32` samples, piece by
   piece or whole, with the decoder of `scriptorium-flac`.

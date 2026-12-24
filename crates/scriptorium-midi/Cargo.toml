@@ -1,0 +1,13 @@
+[package]
+name = "scriptorium-midi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Reads and writes standard MIDI files: notes, tempo, meter, names and controllers, in whole ticks (no dependencies, no unsafe code)"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
