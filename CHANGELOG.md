@@ -6,6 +6,9 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ### Changed
 
+- `scriptorium-stream`: places that several streams prepare at the same time are loaded in turns, the one with the least
+  first. Before, `next_up` filled the first stream's place whole before the second one got anything, so a jump of many
+  tracks waited for the last. Playing streams still come first.
 - `scriptorium-flac`: `encode_stereo` is about eight times as fast, and gives the same bytes. It sums the residuals once for
   all Rice parameters and partitions, and writes only the coding that it chose.
 - `scriptorium-flac`: reading a 16-bit file, its MD5 included, takes about two thirds of the time. What is read and what is
