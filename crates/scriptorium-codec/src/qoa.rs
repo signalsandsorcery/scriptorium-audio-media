@@ -270,7 +270,9 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
 pub fn decode_qoa(bytes: &[u8]) -> Result<DecodedQoa, QoaError> {
     let header = parse_header(bytes)?;
     let num_ch = usize::from(header.channels);
-    let mut channels = vec![Vec::with_capacity(header.total_samples as usize); num_ch];
+    // The header may promise more than the file holds: eight bytes are at most a slice of one channel.
+    let room = (bytes.len() / 8 / num_ch * QOA_SLICE_LEN).min(header.total_samples as usize);
+    let mut channels: Vec<Vec<f32>> = (0..num_ch).map(|_| Vec::with_capacity(room)).collect();
 
     let mut pos = 8usize;
     let mut lms = [Lms::default(); QOA_MAX_CHANNELS];

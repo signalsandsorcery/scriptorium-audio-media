@@ -14,6 +14,8 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 - `scriptorium-flac`: a damaged stream could make the decoder panic, if its residual was cut into more partitions than the
   block has room for. It is now refused with `FLAC_BAD_SUBFRAME`.
+- `scriptorium-codec`: `decode_qoa` reserved memory by what the header says. It now asks for no more than the file can
+  hold.
 
 ### Changed
 
