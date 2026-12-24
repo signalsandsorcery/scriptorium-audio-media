@@ -52,7 +52,8 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Write a song as a standard MIDI file. [`read`](crate::read()) gives the same song back.
+/// Write a song as a standard MIDI file. [`read`](crate::read()) gives the same song back, with one exception: a track
+/// whose end is earlier than its last event comes back ending at that event.
 ///
 /// Where nothing happens for longer than the format can say in one step (268 435 455 ticks), an empty text event is put
 /// in between, which [`read`](crate::read()) counts as skipped.

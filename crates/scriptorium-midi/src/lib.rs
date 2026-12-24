@@ -1,6 +1,6 @@
 //! Standard MIDI files, read and written.
 //!
-//! [`read`] turns the bytes of a `.mid` file into a [`Song`]: tracks of events, each at a whole number of ticks. [`write`]
+//! [`read`] turns the bytes of a `.mid` file into a [`Song`]: tracks of events, each at a whole number of ticks. [`write()`]
 //! turns a song into bytes, and reading those gives the same song. [`Track::notes`] pairs the note events into notes with
 //! a length, for a piano roll, and [`Track::add_notes`] goes the other way.
 //!
@@ -17,6 +17,12 @@
 //! assert_eq!(file.song.tracks[0].notes().notes[0].key, 60);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # The format
+//!
+//! It is described in "Standard MIDI Files" 1.0, document RP-001 of the MIDI Association
+//! (<https://midi.org/standard-midi-files-specification>): the parts of a file, numbers of one to four bytes, a status
+//! that the next event may leave out, and the events for tempo, meter and the end of a track.
 //!
 //! # What is not kept
 //!
@@ -92,7 +98,7 @@ pub enum Time {
 pub struct Track {
     /// The events, by tick. Events on the same tick happen in their order here.
     pub events: Vec<Event>,
-    /// Where the track ends, which can be later than its last event. If it is earlier, [`write`] ends the track at the last
+    /// Where the track ends, which can be later than its last event. If it is earlier, [`write()`] ends the track at the last
     /// event.
     pub end: u64,
 }

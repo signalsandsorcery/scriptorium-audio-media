@@ -145,6 +145,24 @@ fn a_song_becomes_these_very_bytes() {
         ]],
     );
     assert_eq!(write(&song(Format::Tracks, vec![track])).unwrap(), want);
+
+    // An event of the same kind and channel as the one before leaves its status out.
+    let events = vec![
+        on(0, 2, 60, 100),
+        on(0, 2, 64, 100),
+        off(96, 2, 60, 64),
+        off(96, 2, 64, 64),
+    ];
+    let want = file(
+        1,
+        &[&[
+            0, 0x92, 60, 100, 0, 64, 100, // two keys go down
+            0x60, 0x82, 60, 64, 0, 64, 64, // and up
+            0, 0xFF, 0x2F, 0,
+        ]],
+    );
+    let chord = Track { events, end: 96 };
+    assert_eq!(write(&song(Format::Tracks, vec![chord])).unwrap(), want);
 }
 
 #[test]
@@ -208,6 +226,12 @@ fn a_damaged_file_says_where() {
             first + 9,
             Why::NoStatus,
         ),
+        // And so does a system exclusive event.
+        (
+            with_end(&[0, 0x90, 60, 1, 0, 0xF0, 1, 0xF7, 0, 60, 0]),
+            first + 9,
+            Why::NoStatus,
+        ),
         (with_end(&[0, 0x90, 60, 0x80]), first + 3, Why::Value(0x80)),
         (with_end(&[0, 0xF8]), first + 1, Why::Status(0xF8)),
         (
@@ -247,6 +271,29 @@ fn a_damaged_file_says_where() {
         read(&more).unwrap_err().to_string(),
         "the file ends too early (at byte 34)"
     );
+    // The refusal that a file of a real program is most likely to meet says what such a program does.
+    let text = with_end(&[0, 0x90, 60, 1, 0, 0xFF, 1, 0, 0, 60, 0])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("after a meta or system exclusive event") && text.ends_with("(at byte 31)")
+    );
+}
+
+#[test]
+fn a_song_that_goes_on_beyond_the_last_tick_is_refused() {
+    // The longest step and an empty text event, again and again: 7 bytes each.
+    let step = [0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 1, 0];
+    // After this many the song is 1 048 576 ticks before the last tick.
+    let most = 1usize << 20;
+    let end: &[u8] = &[0, 0xFF, 0x2F, 0];
+    let long = |steps: usize| file(1, &[&[step.repeat(steps).as_slice(), end].concat()]);
+    let found = read(&long(most)).unwrap();
+    assert_eq!(found.song.tracks[0].end, MAX_TICK - (1 << 20));
+    assert_eq!(found.skipped.metas, most as u64);
+    // One more is too far, and the place is that step.
+    let (at, why) = (22 + 7 * most, Why::TooLong);
+    assert_eq!(read(&long(most + 1)), Err(ReadError { at, why }));
 }
 
 #[test]

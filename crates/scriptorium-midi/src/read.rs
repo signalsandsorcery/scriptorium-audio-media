@@ -62,7 +62,9 @@ pub enum Why {
     Time,
     /// A number with more than four bytes.
     LongNumber,
-    /// A value without the event it belongs to.
+    /// A value without the event it belongs to. An event may leave out its kind if it is the kind of the event before
+    /// it, but not at the start of a track and not after a meta or system exclusive event. Some programs write the
+    /// kind too seldom, and their files are refused here.
     NoStatus,
     /// A kind of event that cannot be in a file.
     Status(u8),
@@ -84,7 +86,11 @@ impl fmt::Display for ReadError {
             Why::Type(n) => write!(f, "a MIDI file of type {n}"),
             Why::Time => write!(f, "the header does not say what a tick is"),
             Why::LongNumber => write!(f, "a number with more than four bytes"),
-            Why::NoStatus => write!(f, "a value without an event"),
+            Why::NoStatus => write!(
+                f,
+                "an event that does not say what kind it is, at the start of a track or after a meta or system \
+                 exclusive event, where the format wants it said (some programs write such files)"
+            ),
             Why::Status(n) => write!(f, "an event of the unknown kind {n:#04x}"),
             Why::Value(n) => write!(f, "the value {n} in an event"),
             Why::Length => write!(f, "an event of the wrong length"),

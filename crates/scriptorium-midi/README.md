@@ -34,5 +34,10 @@ Two things the format itself cannot say:
   note lies inside another, they come back with their ends exchanged.
 - **How a note stopped if nothing ends it.** It is held to the end of the track and counted as `hung`.
 
+## Not proven
+
+No file written by another program has been opened with it yet. Every file in its tests is made by the tests: by hand,
+by chance, and by damaging good ones. Before you rely on it, try the files you care about.
+
 - **License:** MIT
 - **Status:** not on crates.io yet.
