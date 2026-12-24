@@ -206,3 +206,45 @@ fn racing_recoveries_finish_a_take_once() {
         let _ = fs::remove_dir_all(folder);
     }
 }
+
+/// A virus scanner or a backup can lock a file that it lets others open. Then it cannot be read for a moment, and a take
+/// that was finished without its log would have lost its gaps for good.
+#[cfg(windows)]
+#[test]
+fn a_take_waits_for_a_log_that_is_locked_for_a_moment() {
+    for held in ["the log", "the sound"] {
+        let folder = new_folder(&held.replace(' ', "-"));
+        let (mut tap, mut writer) = start(Disk, &options(&folder)).expect("start");
+        for n in 0..100 {
+            if n == 50 {
+                tap.lost(960);
+            }
+            let _ = tap.push(&[block(n * 480)]);
+        }
+        while matches!(writer.poll(), Step::Busy) {}
+        drop(writer);
+
+        let stranger = fs::read_dir(&folder)
+            .expect("list")
+            .map(|file| file.expect("a file").path())
+            .find(|path| path.to_string_lossy().ends_with(".wavpart") == (held == "the sound"))
+            .map(|path| File::open(path).expect("open"))
+            .expect("the held file");
+        stranger.lock().expect("lock");
+        let found = recover(&Disk, &folder, ORIGIN).expect("recover");
+        assert!(
+            matches!(found.as_slice(), [Found::InUse(_)]),
+            "{held}: {found:?}"
+        );
+
+        drop(stranger);
+        let found = recover(&Disk, &folder, ORIGIN).expect("recover");
+        let [Found::Recovered(report)] = found.as_slice() else {
+            panic!("{held}: {found:?}");
+        };
+        assert_eq!(report.gaps.len(), 1, "{held}");
+        assert_eq!((report.gaps[0].at, report.gaps[0].frames), (24_000, 960));
+        assert!(report.gaps_complete && report.log_ok);
+        let _ = fs::remove_dir_all(folder);
+    }
+}

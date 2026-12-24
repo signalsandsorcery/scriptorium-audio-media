@@ -2,6 +2,14 @@
 
 Scriptorium is pre-1.0: a minor release may change the public API. Each such change is listed here.
 
+## Unreleased
+
+### Fixed
+
+- `scriptorium-record`: on Windows, a take whose log another program had locked for a moment, as a virus scanner can, was
+  finished without it, and its gaps were lost for good. `recover` now says `Found::InUse`, as it does for a file that it
+  cannot open, and the next call finishes the take. A `StorageFile::read_at` of your own says so with `WouldBlock`.
+
 ## 0.3.0 (2026-12-24)
 
 ### Added
