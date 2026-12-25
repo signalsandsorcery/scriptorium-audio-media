@@ -1,4 +1,11 @@
 //! The encoder gives the same bytes for the same sound in every version: songs name their members by a hash of them.
+//!
+//! From 0.3.1, the first version on crates.io, the same sound gives the same bytes in every version. Streams written
+//! by the versions before it, from this repository, differ in two bytes of each frame and its checksums, and still
+//! read: from 0.3.1 every frame names its sample rate and its sample size, which Apple's decoder needs. Nothing else
+//! differs: the test writes those bytes back as 0.3.0 had them and finds 0.3.0's number.
+
+mod common;
 
 use scriptorium_flac::encode_stereo;
 
@@ -10,7 +17,8 @@ fn fingerprint(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Sounds that lead to every way of writing a subframe, in blocks of several lengths. The number is that of version 0.3.0.
+/// Sounds that lead to every way of writing a subframe, in blocks of several lengths. The first number is that of
+/// version 0.3.0, for these streams with their frames' heads as 0.3.0 wrote them. The second is that of 0.3.1.
 #[test]
 fn a_sound_becomes_the_bytes_it_always_became() {
     let mut seed = 1u64;
@@ -21,6 +29,7 @@ fn a_sound_becomes_the_bytes_it_always_became() {
         (seed % (2 * most as u64 + 1)) as i64 - most
     };
     let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut before = hash;
     for bits in [16u8, 24] {
         let full = (1i64 << (bits - 1)) - 1;
         for kind in 0..8 {
@@ -48,8 +57,13 @@ fn a_sound_becomes_the_bytes_it_always_became() {
             for block in [16, 100, 4096, 4608] {
                 let flac = encode_stereo(&sound, 48_000, bits, block).unwrap();
                 hash = fingerprint(hash, &flac);
+                before = fingerprint(before, &common::as_0_3_0(&flac));
             }
         }
     }
-    assert_eq!(hash, 0x53c4_d0fe_05e2_5989, "{hash:#018x}");
+    assert_eq!(
+        before, 0x53c4_d0fe_05e2_5989,
+        "as 0.3.0 wrote it: {before:#018x}"
+    );
+    assert_eq!(hash, 0xf280_4822_bd5a_4ece, "{hash:#018x}");
 }

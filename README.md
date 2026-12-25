@@ -20,9 +20,9 @@ machine, also install a C linker (`sudo apt install build-essential` on Ubuntu).
 cargo add scriptorium-codec
 ```
 
-[`scriptorium-codec`](https://crates.io/crates/scriptorium-codec) is on crates.io, and from 0.3.0 also `scriptorium-flac` and `scriptorium-midi`. The other crates are
-added from this repository, as their sections say. This page describes the main branch: "from 0.3.0" marks what version 0.1.0
-of the codec does not have.
+Releases are on crates.io: [`scriptorium-codec`](https://crates.io/crates/scriptorium-codec), from 0.3.0 also `scriptorium-midi`, and `scriptorium-flac` from 0.3.1
+on. The other crates are added from this repository, as their sections say. This page describes the main branch, which can be
+ahead of the latest release: "from 0.3.0" marks what version 0.1.0 of the codec does not have.
 
 Each example below is a whole `src/main.rs`.
 

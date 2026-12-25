@@ -21,6 +21,24 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
   that: the sound was on the disk, but not yet the header that claims it, so a recovered take could be 0.4 s shorter than
   what had been called safe. A program that was only killed lost nothing.
 
+## 0.3.1 (2026-12-25), `scriptorium-flac` alone
+
+### Fixed
+
+- `scriptorium-flac`: Apple's decoder could not open a stream from `encode_stereo` (tried with
+  `afconvert`). Every frame left its sample rate and its sample size to the stream's head, which RFC 9639 allows and
+  Apple's decoder does not take. Now every frame names its sample size and its sample rate. The eleven rates that
+  RFC 9639 has a code for (8, 16, 22.05, 24, 32, 44.1, 48, 88.2, 96, 176.4 and 192 kHz) take no room. Another rate
+  stands in the frame as a number: whole kHz in one byte if it is that and at most 255 kHz, else Hz in two bytes if it
+  is at most 65 535, else tens of Hz in two bytes if it is that and at most 655 350. `afconvert` of macOS 14 reads
+  streams at 11.025, 12, 37.8, 64, 352.8 and 384 kHz so. Only a rate that none of these can hold, such as 700 001 Hz,
+  is left to the stream's head, and Apple's decoder refuses that stream.
+- **The bytes change, once.** From 0.3.1, the first version on crates.io, the same sound gives the same bytes in every
+  version. Streams written by the versions before it, from this repository, differ in two bytes of each frame and its
+  checksums, and still read. The samples, the lengths and the MD5 are the same.
+  A cache whose keys are hashes of these bytes is made once more for a sound when that sound is encoded again with
+  0.3.1; what is stored under an older stream's hash stays valid for that stream.
+
 ## 0.3.0 (2026-12-24)
 
 ### Added
