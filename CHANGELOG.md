@@ -6,6 +6,9 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ### Added
 
+- `scriptorium-codec`: `Loader` reads a whole WAV or AIFF file into memory, a piece at a time, so that a program can draw in
+  between. It takes the program's `Limits` (sample rates, length, channels) and holds them against what the file has, not
+  against what its header says, before it asks for memory. What it does not take has a type, `Refused`, and a sentence.
 - `scriptorium-record`: the feature `sim`, off by default. Its module `sim` has the simulated disk of this crate's own
   tests: an app can stop it at any operation, pull the plug, and see what its recovery finds.
 
