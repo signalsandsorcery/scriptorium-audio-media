@@ -1,6 +1,7 @@
 //! Reads WAV (RIFF, RF64, BW64), AIFF and AIFF-C, and writes WAV. Bytes and planar `f32` samples only: no files.
 //!
-//! [`decode`] takes a whole file in memory. For larger files, [`parse_header`] finds the sound data, then
+//! [`decode`] takes a whole file in memory, and [`Loader`] does so a piece at a time, within limits, for a program that draws
+//! in between. For larger files, [`parse_header`] finds the sound data, then
 //! [`DataDecoder`] (pieces of any size) or [`decode_frames`] (whole frames) converts it.
 //!
 //! [`extend_outline`] is for drawing the wave: the lowest and highest sample of each stretch.
@@ -16,9 +17,11 @@ use std::io::ErrorKind;
 
 #[cfg(feature = "flac")]
 pub mod flac;
+mod load;
 mod outline;
 pub mod qoa;
 mod wav_write;
+pub use load::{Limits, Loaded, Loader, Refused};
 pub use outline::extend_outline;
 pub use wav_write::{EncodeError, SampleFormat, WavHeader, WavStream, encode_wav};
 
