@@ -9,6 +9,9 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 - `scriptorium-record`: on Windows, a take whose log another program had locked for a moment, as a virus scanner can, was
   finished without it, and its gaps were lost for good. `recover` now says `Found::InUse`, as it does for a file that it
   cannot open, and the next call finishes the take. A `StorageFile::read_at` of your own says so with `WouldBlock`.
+- `scriptorium-record`: `Status::safe_frames` counts what a power cut cannot take any more. Before, it was one flush ahead of
+  that: the sound was on the disk, but not yet the header that claims it, so a recovered take could be 0.4 s shorter than
+  what had been called safe. A program that was only killed lost nothing.
 
 ## 0.3.0 (2026-12-24)
 

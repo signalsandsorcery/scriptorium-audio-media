@@ -449,6 +449,15 @@ impl<S: Storage> Writer<S> {
             }
         };
 
+        // This flush has also stored the header of the period before, so what
+        // that one claims cannot be lost any more. After a failed flush the
+        // header may be gone, and only the sound was written again.
+        if on(Mutant::SafeTooSoon) {
+            self.board.safe.store(total, Relaxed);
+        } else if trouble.is_none() && kind == FlushKind::Full {
+            self.board.safe.store(self.take.state.frames, Relaxed);
+        }
+
         // The sound is stored. Only now may anything claim it. The log goes
         // first, so that every gap in claimed sound is known.
         self.take.state.frames = total;
@@ -464,7 +473,6 @@ impl<S: Storage> Writer<S> {
         if on(Mutant::GapsAfterHeader) {
             self.take.save_log(false, kind);
         }
-        self.board.safe.store(total, Relaxed);
         self.board.log_failed.store(!self.take.log_ok, Relaxed);
 
         // A flush failed but a second try worked. Do not trust this disk for
@@ -569,6 +577,7 @@ impl<S: Storage> Writer<S> {
         self.board.log_failed.store(!self.take.log_ok, Relaxed);
         match result {
             Ok(report) => {
+                self.board.safe.store(report.frames, Relaxed);
                 self.phase = Phase::Finished(report.clone());
                 Step::Finished(report)
             }
@@ -613,7 +622,6 @@ impl<S: Storage> Writer<S> {
         self.pad = 0;
         self.landed = true;
         self.board.written.store(total, Relaxed);
-        self.board.safe.store(total, Relaxed);
         Ok(())
     }
 }
@@ -659,7 +667,8 @@ pub struct Status {
     pub buffer_fill: f32,
     /// Frames handed to the system.
     pub written_frames: u64,
-    /// Frames flushed and claimed by the header.
+    /// Frames that neither a crash nor a power cut can take any more: they are
+    /// flushed, and so is a header that claims them.
     pub safe_frames: u64,
     /// Frames lost so far, for any reason.
     pub lost_frames: u64,

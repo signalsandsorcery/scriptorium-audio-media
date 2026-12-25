@@ -12,6 +12,7 @@ pub(crate) enum Mutant {
     NoFolderFlushAtEnd,
     IntentNotFlushed,
     GapsAfterHeader,
+    SafeTooSoon,
     #[allow(dead_code)] // the check exists only where a file can be renamed while it is open
     NoNameCheck,
 }
