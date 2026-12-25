@@ -827,7 +827,52 @@ pub fn is_silent_tail(interleaved: &[i32], channels: usize, bits_per_sample: u8)
     db < -80.0
 }
 
+/// How a frame names its sample rate (RFC 9639, sections 9.1.2 and 9.1.7): the four bits in its third byte, and for
+/// a rate outside table 15 a number of one or two bytes, which stands after the block's length. Such a rate is
+/// written as whole kHz in one byte if it is that and at most 255 kHz; else in Hz if it is at most 65 535; else in
+/// tens of Hz if it is that and at most 655 350. This order is part of what makes the same sound the same bytes.
+/// A rate that none of the three can hold gets 0: only the stream's head has it.
+fn sample_rate_code(sample_rate: u32) -> (u8, u16, usize) {
+    let common = common_rate_code(sample_rate);
+    if common != 0 {
+        (common, 0, 0)
+    } else if sample_rate.is_multiple_of(1_000) && sample_rate <= 255_000 {
+        (12, (sample_rate / 1_000) as u16, 1)
+    } else if sample_rate <= 65_535 {
+        (13, sample_rate as u16, 2)
+    } else if sample_rate.is_multiple_of(10) && sample_rate <= 655_350 {
+        (14, (sample_rate / 10) as u16, 2)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// The code of a rate that table 15 of RFC 9639 has, or 0.
+fn common_rate_code(sample_rate: u32) -> u8 {
+    match sample_rate {
+        88_200 => 1,
+        176_400 => 2,
+        192_000 => 3,
+        8_000 => 4,
+        16_000 => 5,
+        22_050 => 6,
+        24_000 => 7,
+        32_000 => 8,
+        44_100 => 9,
+        48_000 => 10,
+        96_000 => 11,
+        _ => 0,
+    }
+}
+
 /// Encode interleaved 16-bit or 24-bit signed stereo PCM samples into an RFC 9639 FLAC stream, with their MD5.
+///
+/// Every frame names its sample size and its sample rate. A decoder that reads a frame without the stream's head
+/// needs that, and Apple's decoder asks for it in every frame. The eleven rates that RFC 9639 has a code for (8, 16,
+/// 22.05, 24, 32, 44.1, 48, 88.2, 96, 176.4 and 192 kHz) take no room. Another rate is written into the frame: as
+/// whole kHz in one byte if it is that and at most 255 kHz, else in Hz in two bytes if it is at most 65 535, else
+/// in tens of Hz in two bytes if it is that and at most 655 350. Only a rate that none of these can hold, such as
+/// 700 001 Hz, is left to the stream's head.
 pub fn encode_stereo(
     interleaved: &[i32],
     sample_rate: u32,
@@ -908,14 +953,19 @@ pub fn encode_stereo(
         // Sync 0x3FFE, reserved 0, fixed blocking 0 -> 0xFF 0xF8
         header.push(0xFF);
         header.push(0xF8);
-        // Block size code: 0b0111 = 16-bit (n-1); sample rate code: 0b0000 = from STREAMINFO
-        header.push(0x70);
-        // Channel assignment: 0b0001 (independent) or 0b1010 (mid/side); sample size from STREAMINFO
-        header.push(ch_byte);
+        // Block size code: 0b0111 = 16-bit (n-1); then the sample rate's code, 0 for a rate that has none.
+        let (rate_code, rate_number, rate_bytes) = sample_rate_code(sample_rate);
+        header.push(0x70 | rate_code);
+        // Channel assignment: 0b0001 (independent) or 0b1010 (mid/side); then the sample size, 0b100 for 16 bits
+        // and 0b110 for 24 (RFC 9639, section 9.1.4), and a bit that is always 0.
+        let size_bits = if bits_per_sample == 16 { 0x08u8 } else { 0x0C };
+        header.push(ch_byte | size_bits);
         encode_utf8_number(frame_idx, &mut header);
         let bs_minus_1 = (count - 1) as u16;
         header.push((bs_minus_1 >> 8) as u8);
         header.push((bs_minus_1 & 0xFF) as u8);
+        // A rate outside the table follows the block's length (RFC 9639, section 9.1.7).
+        header.extend_from_slice(&rate_number.to_be_bytes()[2 - rate_bytes..]);
         let h_crc = crc8(&header);
         header.push(h_crc);
 
