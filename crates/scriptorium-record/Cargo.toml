@@ -12,6 +12,8 @@ description = "A crash-safe audio recorder: what you played is on the disk."
 default = ["fs"]
 # The real disk, `Disk`. Without it the crate contains no unsafe code.
 fs = ["dep:libc", "dep:windows-sys"]
+# The simulated disk, `sim::Sim`, for the tests of an app: pull the plug at any operation.
+sim = []
 
 [dependencies]
 scriptorium-codec = { path = "../scriptorium-codec" }

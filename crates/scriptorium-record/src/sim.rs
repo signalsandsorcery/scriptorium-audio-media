@@ -1,4 +1,25 @@
-//! The simulated disk.
+//! A simulated disk, for the tests of an app that records. With the feature
+//! `sim`.
+//!
+//! ```
+//! use scriptorium_record::{Origin, TakeOptions, recover, sim::Sim, start};
+//!
+//! let (disk, origin) = (Sim::default(), Origin(*b"an-installation!"));
+//! let options = TakeOptions::new("takes", "Take", origin, 1, 48_000);
+//! let (mut tap, mut writer) = start(disk.clone(), &options)?;
+//! for _ in 0..200 {
+//!     let _ = tap.push(&[[0.5; 480]]);
+//!     writer.poll();
+//! }
+//! let safe = writer.monitor().status().safe_frames;
+//!
+//! // The plug is pulled, and nothing survives that was not flushed.
+//! let after = disk.cut(|_| None);
+//! let found = recover(&after, &options.folder, origin)?;
+//! assert!(matches!(&found[..], [scriptorium_record::Found::Recovered(take)] if take.frames >= safe));
+//! # assert!(safe > 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! Every change is pending until a flush. A power cut keeps any mix of the
 //! pending changes, and possibly only the first part of one. Growing a file
@@ -57,11 +78,12 @@ struct World {
     hidden: Option<OsString>,
 }
 
-/// A simulated disk. Clones share the same disk.
+/// A simulated disk. Clones share the same disk. It has every folder.
 #[derive(Clone, Default)]
-pub(crate) struct Sim(Rc<RefCell<World>>);
+pub struct Sim(Rc<RefCell<World>>);
 
-pub(crate) struct SimFile {
+/// An open file of a [`Sim`].
+pub struct SimFile {
     sim: Sim,
     ino: usize,
     locked: bool,
@@ -185,6 +207,97 @@ impl World {
 }
 
 impl Sim {
+    /// The machine stops at the operation with this number, 1 being the next.
+    /// The operation still happens, but its caller only gets an error, as from
+    /// then on everybody does. [`killed`](Self::killed) and
+    /// [`cut`](Self::cut) say what is left.
+    pub fn stop_at(&self, op: u64) {
+        let mut world = self.0.borrow_mut();
+        world.ops = 0;
+        world.stop_at = Some(op);
+    }
+
+    /// The disk holds this many bytes. Without it there is no end.
+    pub fn set_capacity(&self, bytes: usize) {
+        self.0.borrow_mut().capacity = Some(bytes);
+    }
+
+    /// The flush with this number fails, loses its data, and later flushes
+    /// report success.
+    pub fn fail_flush(&self, number: u64) {
+        self.0.borrow_mut().fail_flush = Some(number);
+    }
+
+    /// Operations since the beginning, or since [`stop_at`](Self::stop_at).
+    pub fn ops(&self) -> u64 {
+        self.0.borrow().ops
+    }
+
+    /// The files that programs see.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.0.borrow().names.keys().cloned().collect()
+    }
+
+    /// What programs see in a file.
+    pub fn bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        let world = self.0.borrow();
+        world
+            .names
+            .get(path)
+            .map(|ino| world.files[*ino].cache.clone())
+    }
+
+    /// The program was killed; the system lives on and keeps every write.
+    pub fn killed(&self) -> Sim {
+        let world = self.0.borrow();
+        let files = world.files.iter().map(|f| f.cache.clone()).collect();
+        World::restarted(files, world.names.clone(), &world)
+    }
+
+    /// The size of each pending change. Zero means it cannot be cut.
+    pub fn pending(&self) -> Vec<usize> {
+        let world = self.0.borrow();
+        let files = world
+            .files
+            .iter()
+            .flat_map(|f| &f.pending)
+            .map(|c| match c {
+                Change::Data(_, data) => data.len(),
+                _ => 0,
+            });
+        files.chain(world.dir_pending.iter().map(|_| 0)).collect()
+    }
+
+    /// A power cut. `keep` gets the number of each pending change, and says
+    /// how many of its bytes survive, or `None`.
+    pub fn cut(&self, mut keep: impl FnMut(usize) -> Option<usize>) -> Sim {
+        let world = self.0.borrow();
+        let mut number = 0;
+        let mut files = Vec::new();
+        for file in &world.files {
+            let mut bytes = file.durable.clone();
+            for change in &file.pending {
+                if let Some(part) = keep(number) {
+                    apply(&mut bytes, change, part);
+                }
+                number += 1;
+            }
+            files.push(bytes);
+        }
+        let mut names = world.durable_names.clone();
+        for change in &world.dir_pending {
+            if keep(number).is_some() {
+                apply_dir(&mut names, change);
+            }
+            number += 1;
+        }
+        World::restarted(files, names, &world)
+    }
+}
+
+/// For the tests of this crate.
+#[cfg(all(test, not(loom)))]
+impl Sim {
     /// Puts a finished file on the disk. `list` does not show it, as if it had
     /// appeared between listing and renaming.
     pub(crate) fn put_hidden(&self, path: &Path, bytes: &[u8]) {
@@ -200,22 +313,6 @@ impl Sim {
         world.hidden = path.file_name().map(OsString::from);
     }
 
-    pub(crate) fn stop_at(&self, op: u64) {
-        let mut world = self.0.borrow_mut();
-        world.ops = 0;
-        world.stop_at = Some(op);
-    }
-
-    pub(crate) fn set_capacity(&self, bytes: usize) {
-        self.0.borrow_mut().capacity = Some(bytes);
-    }
-
-    /// The flush with this number fails, loses its data, and later flushes
-    /// report success.
-    pub(crate) fn fail_flush(&self, number: u64) {
-        self.0.borrow_mut().fail_flush = Some(number);
-    }
-
     pub(crate) fn block_log(&self) {
         self.0.borrow_mut().block_log = true;
     }
@@ -225,32 +322,12 @@ impl Sim {
         self.0.borrow_mut().replacing = true;
     }
 
-    pub(crate) fn ops(&self) -> u64 {
-        self.0.borrow().ops
-    }
-
     pub(crate) fn flushes(&self) -> u64 {
         self.0.borrow().flushes
     }
 
     pub(crate) fn dead(&self) -> bool {
         self.0.borrow().dead
-    }
-
-    pub(crate) fn used(&self) -> usize {
-        self.0.borrow().used()
-    }
-
-    pub(crate) fn paths(&self) -> Vec<PathBuf> {
-        self.0.borrow().names.keys().cloned().collect()
-    }
-
-    pub(crate) fn bytes(&self, path: &Path) -> Option<Vec<u8>> {
-        let world = self.0.borrow();
-        world
-            .names
-            .get(path)
-            .map(|ino| world.files[*ino].cache.clone())
     }
 
     pub(crate) fn edit(&self, path: &Path, edit: impl FnOnce(&mut Vec<u8>)) {
@@ -277,51 +354,8 @@ impl Sim {
         Sim(Rc::new(RefCell::new(world)))
     }
 
-    /// The program was killed; the system lives on and keeps every write.
-    pub(crate) fn killed(&self) -> Sim {
-        let world = self.0.borrow();
-        let files = world.files.iter().map(|f| f.cache.clone()).collect();
-        World::restarted(files, world.names.clone(), &world)
-    }
-
-    /// The size of each pending change. Zero means it cannot be cut.
-    pub(crate) fn pending(&self) -> Vec<usize> {
-        let world = self.0.borrow();
-        let files = world
-            .files
-            .iter()
-            .flat_map(|f| &f.pending)
-            .map(|c| match c {
-                Change::Data(_, data) => data.len(),
-                _ => 0,
-            });
-        files.chain(world.dir_pending.iter().map(|_| 0)).collect()
-    }
-
-    /// A power cut. `keep` gets the number of each pending change, and says
-    /// how many of its bytes survive, or `None`.
-    pub(crate) fn cut(&self, mut keep: impl FnMut(usize) -> Option<usize>) -> Sim {
-        let world = self.0.borrow();
-        let mut number = 0;
-        let mut files = Vec::new();
-        for file in &world.files {
-            let mut bytes = file.durable.clone();
-            for change in &file.pending {
-                if let Some(part) = keep(number) {
-                    apply(&mut bytes, change, part);
-                }
-                number += 1;
-            }
-            files.push(bytes);
-        }
-        let mut names = world.durable_names.clone();
-        for change in &world.dir_pending {
-            if keep(number).is_some() {
-                apply_dir(&mut names, change);
-            }
-            number += 1;
-        }
-        World::restarted(files, names, &world)
+    pub(crate) fn used(&self) -> usize {
+        self.0.borrow().used()
     }
 }
 

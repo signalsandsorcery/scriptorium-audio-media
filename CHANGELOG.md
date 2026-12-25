@@ -4,6 +4,11 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ## Unreleased
 
+### Added
+
+- `scriptorium-record`: the feature `sim`, off by default. Its module `sim` has the simulated disk of this crate's own
+  tests: an app can stop it at any operation, pull the plug, and see what its recovery finds.
+
 ### Fixed
 
 - `scriptorium-record`: on Windows, a take whose log another program had locked for a moment, as a virus scanner can, was
