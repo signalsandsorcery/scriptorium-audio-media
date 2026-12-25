@@ -233,6 +233,9 @@ cargo run --release --manifest-path examples/record-device/Cargo.toml -- take 10
 disk at every byte, and real recorder processes killed mid-take. Killed after about 6.3 seconds, a real recording held 6.0
 seconds, every sample correct. The system calls for macOS and Windows have only been compiled, not run.
 
+**Test your own app with it:** the feature `sim` gives you that simulated disk, `scriptorium_record::sim::Sim`. Stop it at any
+operation, pull the plug, and see what your app says at the next start.
+
 **On a hard disk,** a flush takes about 30 ms. Eight takes at the default setting then keep it busy almost all the time, so set
 `at_risk` to 3 seconds there. On a solid-state disk or a recent Mac, the default is fine.
 

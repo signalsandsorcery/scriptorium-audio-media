@@ -39,8 +39,8 @@ mod crash_tests;
 mod loom_tests;
 #[cfg(all(test, not(loom)))]
 mod model_tests;
-#[cfg(all(test, not(loom)))]
-mod sim;
+#[cfg(any(feature = "sim", all(test, not(loom))))]
+pub mod sim;
 
 #[cfg(all(feature = "fs", any(unix, windows)))]
 pub use disk::{Disk, DiskFile};

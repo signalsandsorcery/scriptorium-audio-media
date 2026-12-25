@@ -237,6 +237,11 @@ impl Judge<'_> {
         if frames < least {
             return Err(format!("{frames} frames, but {least} were promised"));
         }
+        let status = run.monitor.as_ref().map(Monitor::status);
+        let safe = status.map_or(0, |status| status.safe_frames);
+        if frames < safe {
+            return Err(format!("{frames} frames, but {safe} were called safe"));
+        }
         if !self.report_due {
             return Ok(());
         }
@@ -468,6 +473,7 @@ fn every_ordering_mutant_is_caught() {
         Mutant::NoFolderFlushAtEnd,
         Mutant::IntentNotFlushed,
         Mutant::GapsAfterHeader,
+        Mutant::SafeTooSoon,
     ] {
         let result = with(mutant, || sweep(&WHOLE, &new_disk));
         assert!(result.is_err(), "{mutant:?} was not caught");
