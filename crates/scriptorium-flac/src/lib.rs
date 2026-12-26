@@ -1452,21 +1452,32 @@ pub fn decode_frame(
     Ok(pcm)
 }
 
-/// Decode an entire FLAC stream into `(StreamInfo, interleaved_stereo_samples)`.
+/// Decode an entire FLAC stream into `(StreamInfo, interleaved_stereo_samples)` in a single pass.
 pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> {
-    let (info, index) = index_flac(bytes)?;
-    // Preallocate from the verified frame index instead of untrusted STREAMINFO.total_samples
-    // to prevent OOM aborts on corrupted headers.
-    let actual_samples = index
-        .iter()
-        .try_fold(0usize, |acc, e| acc.checked_add(e.frame_samples as usize))
-        .ok_or(FlacError::BadSubframe("total sample count overflow"))?;
-    let cap = actual_samples
-        .checked_mul(2)
-        .ok_or(FlacError::BadSubframe("output sample count overflow"))?;
-    let mut out = Vec::with_capacity(cap);
-    for entry in &index {
-        out.extend_from_slice(&decode_frame(bytes, &info, entry)?);
+    let (info, mut pos) = parse_stream_info(bytes)?;
+    // Grow incrementally from decoded frames instead of preallocating from untrusted
+    // STREAMINFO.total_samples to prevent OOM aborts on corrupted headers.
+    let mut out = Vec::new();
+    let mut expected_frame = 0u64;
+    let mut actual_samples = 0usize;
+
+    while pos < bytes.len() {
+        let (frame_number, frame_samples, byte_len, pcm) = decode_frame_at(bytes, &info, pos)?;
+        if frame_number != expected_frame {
+            return Err(FlacError::FrameOutOfOrder {
+                expected: expected_frame,
+                got: frame_number,
+            });
+        }
+        actual_samples = actual_samples
+            .checked_add(frame_samples as usize)
+            .ok_or(FlacError::BadSubframe("total sample count overflow"))?;
+        actual_samples
+            .checked_mul(2)
+            .ok_or(FlacError::BadSubframe("output sample count overflow"))?;
+        out.extend_from_slice(&pcm);
+        pos += byte_len;
+        expected_frame += 1;
     }
     Ok((info, out))
 }
