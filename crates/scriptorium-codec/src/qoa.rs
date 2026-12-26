@@ -94,11 +94,11 @@ struct Lms {
 impl Lms {
     #[inline]
     fn predict(&self) -> i32 {
-        let mut pred = 0i32;
+        let mut pred = 0i64;
         for i in 0..QOA_LMS_LEN {
-            pred = pred.wrapping_add(self.weights[i].wrapping_mul(self.history[i]));
+            pred += i64::from(self.weights[i]) * i64::from(self.history[i]);
         }
-        pred >> 13
+        (pred >> 13) as i32
     }
 
     #[inline]
@@ -200,12 +200,14 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
         out.extend_from_slice(&(frame_samples as u16).to_be_bytes());
         out.extend_from_slice(&(frame_size as u16).to_be_bytes());
 
-        for l in &lms[..num_ch] {
-            for &h in &l.history {
-                out.extend_from_slice(&(h as i16).to_be_bytes());
+        for l in &mut lms[..num_ch] {
+            for h in &mut l.history {
+                *h = (*h).clamp(-32768, 32767);
+                out.extend_from_slice(&(*h as i16).to_be_bytes());
             }
-            for &w in &l.weights {
-                out.extend_from_slice(&(w as i16).to_be_bytes());
+            for w in &mut l.weights {
+                *w = (*w).clamp(-32768, 32767);
+                out.extend_from_slice(&(*w as i16).to_be_bytes());
             }
         }
 
@@ -233,12 +235,12 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
                         let dequantized = DEQUANT_TAB[sf_idx as usize][quantized as usize];
                         let reconstructed = clamp_i16(pred + dequantized);
 
-                        let weights_penalty = ((cur_lms.weights[0] * cur_lms.weights[0]
-                            + cur_lms.weights[1] * cur_lms.weights[1]
-                            + cur_lms.weights[2] * cur_lms.weights[2]
-                            + cur_lms.weights[3] * cur_lms.weights[3])
-                            >> 18)
-                            .max(0) as u64;
+                        let w0 = i64::from(cur_lms.weights[0]);
+                        let w1 = i64::from(cur_lms.weights[1]);
+                        let w2 = i64::from(cur_lms.weights[2]);
+                        let w3 = i64::from(cur_lms.weights[3]);
+                        let weights_penalty =
+                            ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) >> 18).max(0) as u64;
                         let err = i64::from(raw - reconstructed);
                         cur_rank = cur_rank.saturating_add((err * err) as u64 + weights_penalty);
                         if cur_rank >= best_rank {
@@ -482,5 +484,23 @@ mod tests {
         let partial_samples =
             u16::from_be_bytes([encoded[partial_off + 4], encoded[partial_off + 5]]);
         assert_eq!(partial_samples, 500);
+    }
+
+    #[test]
+    fn qoa_extreme_full_scale_square_does_not_overflow_or_desync() {
+        let rate = 48_000u32;
+        let len = QOA_FRAME_LEN * 2 + 100;
+        // Full-scale alternating impulses drive LMS weights hard across frame boundaries.
+        let extreme: Vec<f32> = (0..len)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let encoded = encode_qoa(&[&extreme], rate).unwrap();
+        let decoded = decode_qoa(&encoded).unwrap();
+        assert_eq!(decoded.frames, len);
+        assert!(
+            decoded.channels[0]
+                .iter()
+                .all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0)
+        );
     }
 }
