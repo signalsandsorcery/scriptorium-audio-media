@@ -55,7 +55,9 @@ mod read;
 mod write;
 
 pub use notes::{Note, Notes};
-pub use read::{Faults, File, ReadError, Skipped, Why, read};
+pub use read::{
+    Faults, File, ReadError, ReadOptions, Skipped, Why, read, read_full, read_with_options,
+};
 pub use write::{WriteError, write};
 
 /// The last tick a song can reach. At 32 767 ticks a quarter note and 1000 quarter notes a minute this is sixteen years.
@@ -82,6 +84,8 @@ pub enum Format {
     Single,
     /// Type 1: tracks that start together.
     Tracks,
+    /// Type 2: independent tracks (separate patterns or sequences).
+    Independent,
 }
 
 /// What a tick is.
@@ -116,6 +120,32 @@ pub struct Event {
     pub tick: u64,
     /// What happens.
     pub what: What,
+}
+
+/// Musical key signature (`0xFF 0x59` meta event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeySignature {
+    /// Number of sharps (`1..=7`), flats (`-7..=-1`), or `0` (C major / A minor).
+    pub sharps_flats: i8,
+    /// `true` for a minor key, `false` for a major key.
+    pub minor: bool,
+}
+
+/// SMPTE start-time offset of a track (`0xFF 0x54` meta event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmpteOffset {
+    /// Frame rate (`24`, `25`, `29` for 29.97 drop-frame, or `30`).
+    pub fps: u8,
+    /// Hours (`0..=23`).
+    pub hours: u8,
+    /// Minutes (`0..=59`).
+    pub minutes: u8,
+    /// Seconds (`0..=59`).
+    pub seconds: u8,
+    /// Frame within the second (`0..fps`, or `0..=29` for `fps == 29`).
+    pub frames: u8,
+    /// Fractional frame in hundredths (`0..=99`).
+    pub subframes: u8,
 }
 
 /// What an event does. Channels are 0 to 15. Keys, controllers, programs and values are 0 to 127.
@@ -193,7 +223,36 @@ pub enum What {
     },
     /// The track's name. The format does not say in which alphabet, so these are the bytes of the file.
     TrackName(Vec<u8>),
+    /// Sequence number (`0xFF 0x00`), often used to number independent patterns in [`Format::Independent`].
+    SequenceNumber(u16),
+    /// Free-form text (`0xFF 0x01`).
+    Text(Vec<u8>),
+    /// Copyright notice (`0xFF 0x02`).
+    Copyright(Vec<u8>),
+    /// Instrument name (`0xFF 0x04`).
+    InstrumentName(Vec<u8>),
+    /// Sung lyric syllable or line (`0xFF 0x05`).
+    Lyric(Vec<u8>),
+    /// Arrangement or rehearsal marker (`0xFF 0x06`).
+    Marker(Vec<u8>),
+    /// Cue point description (`0xFF 0x07`).
+    CuePoint(Vec<u8>),
+    /// MIDI channel prefix (`0xFF 0x20`, `0..=15`).
+    ChannelPrefix(u8),
+    /// MIDI output port (`0xFF 0x21`, `0..=127`).
+    Port(u8),
+    /// SMPTE start-time offset (`0xFF 0x54`).
+    SmpteOffset(SmpteOffset),
+    /// Musical key signature (`0xFF 0x59`).
+    KeySignature(KeySignature),
+    /// System Exclusive message (`0xF0 <len> <data>`).
+    SysEx(Vec<u8>),
+    /// Escaped or continuation System Exclusive packet (`0xF7 <len> <data>`).
+    EscapeSysEx(Vec<u8>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Event>() == 40);
 
 impl Track {
     /// The first name in the track. Bytes that are not UTF-8 are replaced by `�`.
@@ -202,6 +261,89 @@ impl Track {
             What::TrackName(name) => Some(String::from_utf8_lossy(name).into_owned()),
             _ => None,
         })
+    }
+
+    /// The first instrument name in the track, as lossy UTF-8.
+    pub fn instrument_name(&self) -> Option<String> {
+        self.events.iter().find_map(|event| match &event.what {
+            What::InstrumentName(name) => Some(String::from_utf8_lossy(name).into_owned()),
+            _ => None,
+        })
+    }
+
+    /// The first copyright notice in the track, as lossy UTF-8.
+    pub fn copyright(&self) -> Option<String> {
+        self.events.iter().find_map(|event| match &event.what {
+            What::Copyright(text) => Some(String::from_utf8_lossy(text).into_owned()),
+            _ => None,
+        })
+    }
+
+    /// All markers (`(tick, text)`) in the track, as lossy UTF-8.
+    pub fn markers(&self) -> Vec<(u64, String)> {
+        self.events
+            .iter()
+            .filter_map(|event| match &event.what {
+                What::Marker(text) => {
+                    Some((event.tick, String::from_utf8_lossy(text).into_owned()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// All cue points (`(tick, text)`) in the track, as lossy UTF-8.
+    pub fn cue_points(&self) -> Vec<(u64, String)> {
+        self.events
+            .iter()
+            .filter_map(|event| match &event.what {
+                What::CuePoint(text) => {
+                    Some((event.tick, String::from_utf8_lossy(text).into_owned()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// All lyric events (`(tick, text)`) in the track, as lossy UTF-8.
+    pub fn lyrics(&self) -> Vec<(u64, String)> {
+        self.events
+            .iter()
+            .filter_map(|event| match &event.what {
+                What::Lyric(text) => Some((event.tick, String::from_utf8_lossy(text).into_owned())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// All key signature changes (`(tick, KeySignature)`) in the track.
+    pub fn key_signatures(&self) -> Vec<(u64, KeySignature)> {
+        self.events
+            .iter()
+            .filter_map(|event| match event.what {
+                What::KeySignature(ks) => Some((event.tick, ks)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The first SMPTE offset (`(tick, SmpteOffset)`) in the track, if present.
+    pub fn smpte_offset(&self) -> Option<(u64, SmpteOffset)> {
+        self.events.iter().find_map(|event| match event.what {
+            What::SmpteOffset(s) => Some((event.tick, s)),
+            _ => None,
+        })
+    }
+
+    /// All System Exclusive payloads (`(tick, bytes)`) in the track (`0xF0` and `0xF7` packets).
+    pub fn sysex_events(&self) -> Vec<(u64, &[u8])> {
+        self.events
+            .iter()
+            .filter_map(|event| match &event.what {
+                What::SysEx(data) | What::EscapeSysEx(data) => Some((event.tick, data.as_slice())),
+                _ => None,
+            })
+            .collect()
     }
 }
 

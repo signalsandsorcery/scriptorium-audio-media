@@ -64,6 +64,7 @@ pub fn write(song: &Song) -> Result<Vec<u8>, WriteError> {
         Format::Single if count != 1 => return Err(WriteError::TrackCount),
         Format::Single => 0u16,
         Format::Tracks => 1,
+        Format::Independent => 2,
     };
     let time = match song.time {
         Time::PerQuarter(ticks @ 1..=0x7FFF) => ticks.to_be_bytes(),
@@ -188,6 +189,125 @@ fn put(out: &mut Vec<u8>, what: &What, running: &mut Option<u8>) -> Option<()> {
                 return None;
             }
             put_meta(out, 0x03, name, running);
+            return Some(());
+        }
+        What::SequenceNumber(seq) => {
+            put_meta(out, 0x00, &seq.to_be_bytes(), running);
+            return Some(());
+        }
+        What::Text(ref text) => {
+            if text.len() as u64 > MAX_STEP {
+                return None;
+            }
+            put_meta(out, 0x01, text, running);
+            return Some(());
+        }
+        What::Copyright(ref text) => {
+            if text.len() as u64 > MAX_STEP {
+                return None;
+            }
+            put_meta(out, 0x02, text, running);
+            return Some(());
+        }
+        What::InstrumentName(ref name) => {
+            if name.len() as u64 > MAX_STEP {
+                return None;
+            }
+            put_meta(out, 0x04, name, running);
+            return Some(());
+        }
+        What::Lyric(ref text) => {
+            if text.len() as u64 > MAX_STEP {
+                return None;
+            }
+            put_meta(out, 0x05, text, running);
+            return Some(());
+        }
+        What::Marker(ref text) => {
+            if text.len() as u64 > MAX_STEP {
+                return None;
+            }
+            put_meta(out, 0x06, text, running);
+            return Some(());
+        }
+        What::CuePoint(ref text) => {
+            if text.len() as u64 > MAX_STEP {
+                return None;
+            }
+            put_meta(out, 0x07, text, running);
+            return Some(());
+        }
+        What::ChannelPrefix(ch) => {
+            if ch > 15 {
+                return None;
+            }
+            put_meta(out, 0x20, &[ch], running);
+            return Some(());
+        }
+        What::Port(port) => {
+            if port > 127 {
+                return None;
+            }
+            put_meta(out, 0x21, &[port], running);
+            return Some(());
+        }
+        What::SmpteOffset(s) => {
+            let rate_bits = match s.fps {
+                24 => 0u8,
+                25 => 1,
+                29 => 2,
+                30 => 3,
+                _ => return None,
+            };
+            let max_frame = if s.fps == 29 { 29 } else { s.fps - 1 };
+            if s.hours > 23
+                || s.minutes > 59
+                || s.seconds > 59
+                || s.frames > max_frame
+                || s.subframes > 99
+            {
+                return None;
+            }
+            let bytes = [
+                (rate_bits << 5) | s.hours,
+                s.minutes,
+                s.seconds,
+                s.frames,
+                s.subframes,
+            ];
+            put_meta(out, 0x54, &bytes, running);
+            return Some(());
+        }
+        What::KeySignature(ks) => {
+            if !(-7..=7).contains(&ks.sharps_flats) {
+                return None;
+            }
+            put_meta(
+                out,
+                0x59,
+                &[ks.sharps_flats as u8, u8::from(ks.minor)],
+                running,
+            );
+            return Some(());
+        }
+        What::SysEx(ref data) => {
+            if data.len() as u64 > MAX_STEP {
+                return None;
+            }
+            *running = None;
+            out.push(0xF0);
+            put_number(out, data.len() as u32);
+            out.extend(data);
+            return Some(());
+        }
+        What::EscapeSysEx(ref data) => {
+            if data.len() as u64 > MAX_STEP {
+                return None;
+            }
+            *running = None;
+            out.push(0xF7);
+            put_number(out, data.len() as u32);
+            out.extend(data);
             return Some(());
         }
     };

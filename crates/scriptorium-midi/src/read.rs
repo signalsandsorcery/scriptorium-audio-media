@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::{Event, Format, MAX_TICK, Song, Time, Track, What};
+use crate::{Event, Format, KeySignature, MAX_TICK, SmpteOffset, Song, Time, Track, What};
 
 /// What was in a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,8 +104,45 @@ impl fmt::Display for ReadError {
 
 impl core::error::Error for ReadError {}
 
+/// Options controlling SMF Type 2 support and optional metadata / SysEx preservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// Accept SMF Type 2 ([`Format::Independent`]) files in addition to Types 0 and 1.
+    pub allow_independent: bool,
+    /// Preserve optional meta events (`KeySignature`, `SmpteOffset`, `Marker`, `CuePoint`,
+    /// `Lyric`, `Text`, `Copyright`, `InstrumentName`, `SequenceNumber`, `ChannelPrefix`,
+    /// `Port`) and `SysEx` / `EscapeSysEx` events in [`Track::events`] instead of skipping them.
+    pub keep_metadata: bool,
+}
+
+impl ReadOptions {
+    /// Options used by [`read`]: SMF Types 0 and 1 only; optional meta and SysEx events are skipped.
+    pub const DEFAULT: Self = Self {
+        allow_independent: false,
+        keep_metadata: false,
+    };
+
+    /// Options used by [`read_full`]: SMF Types 0, 1, and 2, preserving standard metadata and SysEx events.
+    pub const FULL: Self = Self {
+        allow_independent: true,
+        keep_metadata: true,
+    };
+}
+
 /// Read a standard MIDI file of type 0 or 1.
 pub fn read(bytes: &[u8]) -> Result<File, ReadError> {
+    read_with_options(bytes, ReadOptions::DEFAULT)
+}
+
+/// Read a standard MIDI file of type 0, 1, or 2 ([`Format::Independent`]), preserving standard
+/// metadata (`KeySignature`, `SmpteOffset`, `Marker`, `CuePoint`, `Lyric`, `Text`, `Copyright`,
+/// `InstrumentName`, `SequenceNumber`, `ChannelPrefix`, `Port`) and `SysEx` events.
+pub fn read_full(bytes: &[u8]) -> Result<File, ReadError> {
+    read_with_options(bytes, ReadOptions::FULL)
+}
+
+/// Read a standard MIDI file with explicit [`ReadOptions`].
+pub fn read_with_options(bytes: &[u8], options: ReadOptions) -> Result<File, ReadError> {
     let mut file = Bytes { bytes, at: 0 };
     if !bytes.starts_with(b"MThd") {
         return Err(file.wrong(Why::NotMidi));
@@ -116,6 +153,7 @@ pub fn read(bytes: &[u8]) -> Result<File, ReadError> {
     let format = match header.u16()? {
         0 => Format::Single,
         1 => Format::Tracks,
+        2 if options.allow_independent => Format::Independent,
         n => return Err(header.wrong_at(at, Why::Type(n))),
     };
     let said = header.u16()?;
@@ -134,7 +172,12 @@ pub fn read(bytes: &[u8]) -> Result<File, ReadError> {
         let whole = tracks.len() >= usize::from(said);
         match file.take(4).and_then(|_| file.part()) {
             Ok(mut track) if is_track => {
-                tracks.push(read_track(&mut track, &mut skipped, &mut faults)?);
+                tracks.push(read_track(
+                    &mut track,
+                    &mut skipped,
+                    &mut faults,
+                    options.keep_metadata,
+                )?);
             }
             Ok(_) => skipped.chunks += 1,
             // Every track is there. What follows is no part of a MIDI file.
@@ -145,14 +188,21 @@ pub fn read(bytes: &[u8]) -> Result<File, ReadError> {
             Err(error) => return Err(error),
         }
     }
-    let single = format == Format::Single && tracks.len() == 1;
-    if tracks.len() != usize::from(said) || (format == Format::Single && !single) {
-        faults.track_count = Some(said);
-    }
-    let format = if single {
-        Format::Single
+    let format = if format == Format::Independent {
+        if tracks.len() != usize::from(said) {
+            faults.track_count = Some(said);
+        }
+        Format::Independent
     } else {
-        Format::Tracks
+        let single = format == Format::Single && tracks.len() == 1;
+        if tracks.len() != usize::from(said) || (format == Format::Single && !single) {
+            faults.track_count = Some(said);
+        }
+        if single {
+            Format::Single
+        } else {
+            Format::Tracks
+        }
     };
     let song = Song {
         format,
@@ -183,6 +233,7 @@ fn read_track(
     track: &mut Bytes<'_>,
     skipped: &mut Skipped,
     faults: &mut Faults,
+    keep_metadata: bool,
 ) -> Result<Track, ReadError> {
     let mut events = Vec::new();
     let mut tick = 0u64;
@@ -239,6 +290,7 @@ fn read_track(
                         })
                     }
                     (0x2F | 0x51 | 0x58, _) => return Err(track.wrong_at(at, Why::Length)),
+                    _ if keep_metadata => parse_optional_meta(track, kind, data, at, skipped)?,
                     _ => {
                         skipped.metas += 1;
                         None
@@ -248,9 +300,17 @@ fn read_track(
             0xF0 | 0xF7 => {
                 running = None;
                 let length = track.number()?;
-                track.take(length as usize)?;
-                skipped.exclusives += 1;
-                None
+                let data = track.take(length as usize)?;
+                if keep_metadata {
+                    Some(if status == 0xF0 {
+                        What::SysEx(data.to_vec())
+                    } else {
+                        What::EscapeSysEx(data.to_vec())
+                    })
+                } else {
+                    skipped.exclusives += 1;
+                    None
+                }
             }
             other => return Err(track.wrong_at(at, Why::Status(other))),
         };
@@ -258,6 +318,80 @@ fn read_track(
             events.push(Event { tick, what });
         }
     }
+}
+
+fn parse_optional_meta(
+    track: &Bytes<'_>,
+    kind: u8,
+    data: &[u8],
+    at: usize,
+    skipped: &mut Skipped,
+) -> Result<Option<What>, ReadError> {
+    let what = match (kind, data) {
+        (0x00, &[a, b]) => What::SequenceNumber(u16::from_be_bytes([a, b])),
+        (0x00, _) => return Err(track.wrong_at(at, Why::Length)),
+        (0x01, text) => What::Text(text.to_vec()),
+        (0x02, text) => What::Copyright(text.to_vec()),
+        (0x04, name) => What::InstrumentName(name.to_vec()),
+        (0x05, text) => What::Lyric(text.to_vec()),
+        (0x06, text) => What::Marker(text.to_vec()),
+        (0x07, text) => What::CuePoint(text.to_vec()),
+        (0x20, &[ch]) => {
+            if ch > 15 {
+                return Err(track.wrong_at(at + 1, Why::Meaning));
+            }
+            What::ChannelPrefix(ch)
+        }
+        (0x20, _) => return Err(track.wrong_at(at, Why::Length)),
+        (0x21, &[port]) => {
+            if port > 127 {
+                return Err(track.wrong_at(at + 1, Why::Meaning));
+            }
+            What::Port(port)
+        }
+        (0x21, _) => return Err(track.wrong_at(at, Why::Length)),
+        (0x54, &[hr, minutes, seconds, frames, subframes]) => {
+            if (hr & 0x80) != 0 {
+                return Err(track.wrong_at(at + 1, Why::Meaning));
+            }
+            let fps = match (hr >> 5) & 0x03 {
+                0 => 24,
+                1 => 25,
+                2 => 29,
+                _ => 30,
+            };
+            let hours = hr & 0x1F;
+            let max_frame = if fps == 29 { 29 } else { fps - 1 };
+            if hours > 23 || minutes > 59 || seconds > 59 || frames > max_frame || subframes > 99 {
+                return Err(track.wrong_at(at + 1, Why::Meaning));
+            }
+            What::SmpteOffset(SmpteOffset {
+                fps,
+                hours,
+                minutes,
+                seconds,
+                frames,
+                subframes,
+            })
+        }
+        (0x54, _) => return Err(track.wrong_at(at, Why::Length)),
+        (0x59, &[sf, mi]) => {
+            let sharps_flats = sf as i8;
+            if !(-7..=7).contains(&sharps_flats) || mi > 1 {
+                return Err(track.wrong_at(at + 1, Why::Meaning));
+            }
+            What::KeySignature(KeySignature {
+                sharps_flats,
+                minor: mi == 1,
+            })
+        }
+        (0x59, _) => return Err(track.wrong_at(at, Why::Length)),
+        _ => {
+            skipped.metas += 1;
+            return Ok(None);
+        }
+    };
+    Ok(Some(what))
 }
 
 fn channel_event(track: &mut Bytes<'_>, status: u8) -> Result<What, ReadError> {
