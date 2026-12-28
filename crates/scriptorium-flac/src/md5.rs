@@ -118,6 +118,17 @@ pub(crate) fn of_wide_samples(samples: &[i32], bits: u8) -> [u8; 16] {
     )
 }
 
+/// The MD5 of planar channels as FLAC defines it: frame-interleaved, sign-extended to whole bytes, little-endian.
+pub(crate) fn of_planar_samples(channels: &[&[i32]], bits: u8) -> [u8; 16] {
+    let bytes = usize::from(bits.div_ceil(8));
+    let frames = channels.first().map_or(0, |c| c.len());
+    digest((0..frames).flat_map(|f| {
+        channels
+            .iter()
+            .flat_map(move |ch| ch[f].to_le_bytes().into_iter().take(bytes))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::digest;

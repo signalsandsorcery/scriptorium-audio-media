@@ -40,3 +40,44 @@ fn a_flac_file_is_known_by_its_first_bytes() {
     assert!(!is_flac(&wav));
     assert!(FlacReader::open(&wav, 2).is_err());
 }
+
+#[test]
+fn flac_32bit_and_multichannel_match_wav_i32_decoding() {
+    let ch0 = [
+        i32::MIN,
+        i32::MAX,
+        0,
+        1,
+        -1,
+        (1 << 24) + 1,
+        (1 << 24) + 3,
+        0x4000_0000,
+    ];
+    let ch1 = [
+        i32::MAX,
+        i32::MIN,
+        -0x4000_0000,
+        0x2000_0000,
+        123_456_789,
+        -123_456_789,
+        0,
+        -1,
+    ];
+    let ch2 = [0, 100, -100, 0x1000_0000, -0x1000_0000, 7, -7, 42];
+    let flac = scriptorium_flac::encode_pcm(&[&ch0, &ch1, &ch2], 96_000, 32, 64).unwrap();
+    let read = decode_flac(&flac, 3, 16).unwrap();
+    assert_eq!(read.info.sample_rate, 96_000);
+    assert_eq!(read.info.channels, 3);
+    assert_eq!(read.info.bits_per_sample, 32);
+
+    // Compare against raw 32-bit PCM WAV decoded by `scriptorium_codec::decode`.
+    let scale = 1.0_f64 / ((1u64 << 31) as f64);
+    for (c, raw) in [&ch0, &ch1, &ch2].into_iter().enumerate() {
+        let want: Vec<f32> = raw.iter().map(|&v| (v as f64 * scale) as f32).collect();
+        let got_bits: Vec<u32> = read.channels[c].iter().map(|v| v.to_bits()).collect();
+        let want_bits: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, want_bits, "32-bit channel {c}");
+    }
+    assert_eq!(read.channels[0][0], -1.0);
+    assert_eq!(read.channels[0][1], 1.0);
+}

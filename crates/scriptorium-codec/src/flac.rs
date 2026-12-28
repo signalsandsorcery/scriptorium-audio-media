@@ -1,4 +1,4 @@
-//! Reads FLAC into planar `f32` samples: 1 to 8 channels of 4 to 24 bits.
+//! Reads FLAC into planar `f32` samples: 1 to 8 channels of 4 to 32 bits.
 //!
 //! This module needs the feature `flac`. The decoder is [`scriptorium_flac`]. [`FlacReader`] gives a file piece by piece, [`decode_flac`] all of it.
 
@@ -54,8 +54,7 @@ impl<B: AsRef<[u8]>> FlacReader<B> {
     ///
     /// After an error nothing more can be read, and what came before it is good.
     pub fn next_piece(&mut self) -> Result<Option<Vec<Vec<f32>>>, FlacError> {
-        // Exact: no sample has more than 24 bits.
-        let scale = 1.0 / (1u32 << (self.info().bits_per_sample - 1)) as f32;
+        let scale = (1.0 / ((1u64 << (self.info().bits_per_sample - 1)) as f64)) as f32;
         let Some(channels) = self.reader.next_frame()? else {
             return Ok(None);
         };

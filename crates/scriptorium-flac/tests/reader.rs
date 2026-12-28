@@ -98,7 +98,7 @@ fn by_hand(bits: u32, channels: usize, total: u64, by_sample: bool, blocks: &[us
 #[test]
 fn every_depth_and_blocks_of_any_length_are_read() {
     let blocks = [30, 7, 60];
-    for bits in [8, 12, 16, 20, 24] {
+    for bits in [8, 12, 16, 20, 24, 32] {
         for by_sample in [false, true] {
             for (total, frames) in [(97, 97), (0, 97), (90, 90)] {
                 let expected: Vec<Vec<i32>> = (0..2)
