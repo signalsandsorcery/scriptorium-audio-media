@@ -854,3 +854,90 @@ fn each_block_reports_the_state_a_fresh_look_would() {
     assert_eq!(&states[..4], &[State::Playing; 4]);
     assert_eq!(states[6], State::Failed(Fault::Read), "{states:?}");
 }
+
+#[test]
+fn sample_rate_bounds_1_hz_to_1_536_khz() {
+    struct RateSource {
+        rate: f64,
+        frames: u64,
+    }
+    impl Frames for RateSource {
+        fn info(&self) -> Info {
+            Info {
+                channels: 1,
+                sample_rate: self.rate,
+                frames: self.frames,
+            }
+        }
+        fn preferred(&self) -> usize {
+            64
+        }
+        fn read(&mut self, frame: u64, outs: &mut [&mut [f32]]) -> Result<(), StreamError> {
+            for (i, slot) in outs[0].iter_mut().enumerate() {
+                *slot = value(frame + i as u64);
+            }
+            Ok(())
+        }
+    }
+
+    for bad in [
+        0.0,
+        0.5,
+        -1.0,
+        1_536_000.5,
+        1_536_001.0,
+        f64::NAN,
+        f64::INFINITY,
+    ] {
+        let cfg = Config {
+            seconds: 0.1,
+            ..Config::default()
+        };
+        assert!(
+            matches!(
+                stream(
+                    RateSource {
+                        rate: bad,
+                        frames: 8
+                    },
+                    cfg
+                ),
+                Err(StreamError::Invalid(_))
+            ),
+            "expected rejection for {bad}"
+        );
+    }
+
+    for good in [
+        1.0,
+        50.0,
+        999.0,
+        705_600.0,
+        768_000.0,
+        1_411_200.0,
+        1_536_000.0,
+    ] {
+        let cfg = Config {
+            seconds: 0.1,
+            ..Config::default()
+        };
+        let (mut reader, mut feeder) = stream(
+            RateSource {
+                rate: good,
+                frames: 6,
+            },
+            cfg,
+        )
+        .unwrap_or_else(|e| {
+            panic!("expected {good} Hz to succeed: {e}");
+        });
+        let mut heard = Vec::new();
+        while reader.state() != State::Ended {
+            while feeder.fill().unwrap().again == Again::Now {}
+            let mut out = [0.0; 1];
+            let b = reader.read(&mut [&mut out[..]]);
+            heard.extend_from_slice(&out[..b.played]);
+        }
+        assert_heard(&heard, &exact(0, 6));
+    }
+}

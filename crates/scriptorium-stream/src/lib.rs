@@ -76,9 +76,9 @@ struct Readme;
 /// Settings for [`stream`].
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Length of each lane, 0.1 to 10 seconds. Default 1.0.
+    /// Length of each lane, 0.1 to 10 seconds (at least 4 frames). Default 1.0.
     ///
-    /// Memory: `lanes * channels * ceil(seconds * rate) * 4` bytes, where
+    /// Memory: `lanes * channels * max(4, ceil(seconds * rate)) * 4` bytes, where
     /// `lanes` is 2, or 1 with [`Lanes::One`].
     pub seconds: f64,
     /// Where playback starts. Default: frame 0, no loop.
@@ -250,8 +250,10 @@ pub fn stream_in<S: Frames, M: RingMemory>(
     if !(1..=8).contains(&info.channels) {
         return Err(StreamError::Invalid("channels must be 1 to 8"));
     }
-    if !(1_000.0..=768_000.0).contains(&info.sample_rate) {
-        return Err(StreamError::Invalid("sample rate must be 1 kHz to 768 kHz"));
+    if !(1.0..=1_536_000.0).contains(&info.sample_rate) {
+        return Err(StreamError::Invalid(
+            "sample rate must be 1 Hz to 1,536 kHz",
+        ));
     }
     if !(0.1..=10.0).contains(&config.seconds) {
         return Err(StreamError::Invalid("seconds must be 0.1 to 10"));
@@ -267,7 +269,7 @@ pub fn stream_in<S: Frames, M: RingMemory>(
     if !(1..=65_536).contains(&fade) {
         return Err(StreamError::Invalid("a fade must be 1 to 65,536 frames"));
     }
-    let cap = (config.seconds * info.sample_rate).ceil() as usize;
+    let cap = ((config.seconds * info.sample_rate).ceil() as usize).max(4);
     let play = config.play;
     if play.decide == Decide::PerBlock && fade as usize > cap / 4 {
         return Err(StreamError::Invalid(

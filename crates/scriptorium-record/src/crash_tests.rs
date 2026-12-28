@@ -649,4 +649,38 @@ fn bad_options_are_named() {
     options.name = "a/b".into();
     let result = start(new_disk(), &options);
     assert!(matches!(result, Err(StartError::InvalidOption("name"))));
+
+    for bad_rate in [0_u32, 1_536_001, u32::MAX] {
+        let mut opts = SHORT.options();
+        opts.sample_rate = bad_rate;
+        assert!(
+            matches!(
+                start(new_disk(), &opts),
+                Err(StartError::InvalidOption("sample_rate"))
+            ),
+            "rate {bad_rate}"
+        );
+    }
+}
+
+#[test]
+fn low_rate_and_dxd2x_takes_record_and_finish() {
+    for rate in [1_u32, 50, 705_600, 768_000, 1_411_200, 1_536_000] {
+        let sim = new_disk();
+        let mut options = TakeOptions::new(folder(), "Rate", ORIGIN, 1, rate);
+        options.buffer = Duration::from_secs(1);
+        options.max_block = options.max_block.min(rate as usize);
+        let (mut tap, mut writer) = start(sim.clone(), &options)
+            .unwrap_or_else(|e| panic!("rate {rate} Hz should start: {e}"));
+        for i in 0..4 {
+            assert_eq!(tap.push(&[[sample(i, 0)]]), crate::Pushed::Stored);
+            let _ = pump(&mut writer);
+        }
+        tap.end(Ended::Normal);
+        let Step::Finished(report) = pump(&mut writer) else {
+            panic!("rate {rate} Hz did not finish");
+        };
+        assert_eq!(report.frames, 4);
+        assert_eq!(report.sample_rate, rate);
+    }
 }

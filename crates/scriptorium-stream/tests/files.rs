@@ -208,3 +208,34 @@ fn a_file_cut_short_while_it_plays_is_a_fault() {
     assert_eq!(errors, 1);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn low_rate_and_dxd2x_wav_files_stream_bit_exact() {
+    let samples = [
+        0.25_f32, -0.5, 0.75, -0.125, 0.0, 0.5, -0.25, 0.125, 0.5, -0.75,
+    ];
+    for rate in [1_u32, 100, 705_600, 768_000, 1_411_200, 1_536_000] {
+        let bytes = encode_wav(&[&samples[..], &samples[..]], rate, SampleFormat::F32).unwrap();
+        let source = FileFrames::open(Mem(bytes.clone()), 2, DEFAULT_READ_BYTES)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let (mut reader, mut feeder) = stream(
+            source,
+            Config {
+                seconds: 0.1,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut heard = [Vec::new(), Vec::new()];
+        while reader.state() != State::Ended {
+            while feeder.fill().unwrap().again == Again::Now {}
+            let (mut a, mut b) = ([0.0f32; 2], [0.0f32; 2]);
+            let n = reader.read(&mut [&mut a[..], &mut b[..]]).played;
+            heard[0].extend(a[..n].iter().map(|s| s.to_bits()));
+            heard[1].extend(b[..n].iter().map(|s| s.to_bits()));
+        }
+        assert_eq!(reader.counters(), Counters::default(), "{rate} Hz");
+        assert_eq!(heard, whole(&bytes), "{rate} Hz");
+    }
+}

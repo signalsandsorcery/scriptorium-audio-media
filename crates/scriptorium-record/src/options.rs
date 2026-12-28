@@ -70,7 +70,7 @@ pub struct TakeOptions {
     pub origin: Origin,
     /// 1 to 8.
     pub channels: u16,
-    /// 1,000 to 768,000.
+    /// 1 to 1,536,000.
     pub sample_rate: u32,
     /// Default 24-bit.
     pub format: TakeFormat,
@@ -103,6 +103,7 @@ impl TakeOptions {
         channels: u16,
         sample_rate: u32,
     ) -> Self {
+        let default_max_block = 8192.min(10usize.saturating_mul(sample_rate as usize).max(1));
         Self {
             folder: folder.into(),
             name: name.into(),
@@ -110,7 +111,7 @@ impl TakeOptions {
             channels,
             sample_rate,
             format: TakeFormat::I24,
-            max_block: 8192,
+            max_block: default_max_block,
             buffer: Duration::from_secs(10),
             at_risk: Duration::from_secs(1),
             flush: FlushPolicy::Full,
@@ -137,7 +138,7 @@ impl TakeOptions {
             (1..=MAX_CHANNELS as u16).contains(&self.channels),
             "channels",
         )?;
-        need((1_000..=768_000).contains(&self.sample_rate), "sample_rate")?;
+        need((1..=1_536_000).contains(&self.sample_rate), "sample_rate")?;
         need((seconds(1)..=seconds(30)).contains(&self.buffer), "buffer")?;
         let risk = Duration::from_millis(500)..=seconds(30);
         need(risk.contains(&self.at_risk), "at_risk")?;

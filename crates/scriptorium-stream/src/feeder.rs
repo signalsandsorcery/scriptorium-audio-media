@@ -158,7 +158,7 @@ pub struct Feeder<S: Frames> {
 impl<S: Frames> Feeder<S> {
     pub(crate) fn new(shared: Arc<Shared>, source: S, info: Info, full: u32, snap: Words) -> Self {
         let cap = shared.lanes[0].cap();
-        let step = source.preferred().clamp(1, cap / 4);
+        let step = source.preferred().clamp(1, (cap / 4).max(1));
         Self {
             shared: Keep::new(shared),
             source,

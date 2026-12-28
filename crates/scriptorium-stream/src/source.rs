@@ -17,7 +17,7 @@ pub struct Info {
 
 /// Samples by frame number. Implement it to stream something else.
 pub trait Frames {
-    /// Must not change. 1 to 8 channels, 1 kHz to 768 kHz.
+    /// Must not change. 1 to 8 channels, 1 Hz to 1,536 kHz.
     fn info(&self) -> Info;
     /// Frames per read that suit the source.
     fn preferred(&self) -> usize;
