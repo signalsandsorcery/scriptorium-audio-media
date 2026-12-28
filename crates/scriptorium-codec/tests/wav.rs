@@ -242,23 +242,31 @@ fn floats_pass_and_non_finite_becomes_0() {
     assert_eq!(d.stats.non_finite, 3, "±1e39 overflow, and the NaN");
 }
 
-/// The encodings: tag 1 with 8, 16, 24 or 32 bits; tag 3 with 32 or 64. Every other tag and depth is refused.
+/// The encodings: tag 1 with 1..=32 bits (aligned to `channels * ceil(bits/8)` for non-multiples of 8);
+/// tag 3 with 32 or 64; tags 6 (A-law) and 7 (mu-law) with 8 bits. Every other tag and depth is refused.
 #[test]
 fn the_encodings() {
     for (tag, bits, ok) in [
-        (1u16, 8u16, true),
+        (1u16, 1u16, true),
+        (1, 8, true),
+        (1, 12, true),
         (1, 16, true),
+        (1, 20, true),
         (1, 24, true),
+        (1, 28, true),
         (1, 32, true),
         (3, 32, true),
         (3, 64, true),
-        (1, 12, false),
-        (1, 20, false),
+        (6, 8, true),
+        (7, 8, true),
+        (1, 0, false),
+        (1, 33, false),
         (1, 64, false),
         (3, 16, false),
         (3, 24, false),
+        (6, 16, false),
+        (7, 16, false),
         (2, 4, false),
-        (6, 8, false),
         (0x55, 16, false),
     ] {
         let bytes = bits.div_ceil(8).max(1);
@@ -280,6 +288,79 @@ fn the_encodings() {
             }
         }
     }
+    // Non-byte-multiple plain TAG_PCM requires block_align == channels * bits.div_ceil(8) (rejects packed nibbles).
+    let packed_12 = riff(&[
+        chunk(b"fmt ", fmt16(1, 2, 48_000, 3, 12)),
+        chunk(b"data", vec![0; 12]),
+    ]);
+    assert_eq!(
+        err(&packed_12),
+        DecodeError::UnsupportedEncoding { tag: 1, bits: 12 }
+    );
+}
+
+#[test]
+fn g711_alaw_and_mulaw_and_valid_bits_masking() {
+    // ITU-T G.711 exact expansion values for key codewords, plain and EXTENSIBLE.
+    let codes = [0x00u8, 0x7F, 0x80, 0xFF, 0x55, 0xD5, 0x2A, 0xAA];
+    let want_alaw = [
+        -5504.0f32 / 32_768.0,
+        -848.0 / 32_768.0,
+        5504.0 / 32_768.0,
+        848.0 / 32_768.0,
+        -8.0 / 32_768.0,
+        8.0 / 32_768.0,
+        -32256.0 / 32_768.0,
+        32256.0 / 32_768.0,
+    ];
+    let want_mulaw = [
+        -32124.0f32 / 32_768.0,
+        0.0,
+        32124.0 / 32_768.0,
+        0.0,
+        -716.0 / 32_768.0,
+        716.0 / 32_768.0,
+        -5372.0 / 32_768.0,
+        5372.0 / 32_768.0,
+    ];
+    for fmt_body in [
+        fmt16(6, 1, 8_000, 1, 8),
+        fmt_ext(1, 8_000, 8, 8, 22, guid(6)),
+    ] {
+        let f = riff(&[chunk(b"fmt ", fmt_body), chunk(b"data", codes.to_vec())]);
+        let d = decode(&f, 1).unwrap();
+        assert_eq!(d.header.format.encoding, Encoding::ALaw);
+        assert_eq!(d.samples, want_alaw);
+    }
+    for fmt_body in [
+        fmt16(7, 1, 8_000, 1, 8),
+        fmt_ext(1, 8_000, 8, 8, 22, guid(7)),
+    ] {
+        let f = riff(&[chunk(b"fmt ", fmt_body), chunk(b"data", codes.to_vec())]);
+        let d = decode(&f, 1).unwrap();
+        assert_eq!(d.header.format.encoding, Encoding::MuLaw);
+        assert_eq!(d.samples, want_mulaw);
+    }
+
+    // 12-bit in 16-bit, 20-bit in 24-bit, and 24-bit in 32-bit mask low container garbage bits.
+    let d12 = decode(&pcm(1, 12, 0x123Fi16.to_le_bytes().to_vec()), 1).unwrap();
+    assert_eq!(d12.header.format.encoding, Encoding::I16);
+    assert_eq!(d12.header.format.valid_bits, 12);
+    assert_eq!(d12.samples, [f32::from(0x1230i16) / 32_768.0]);
+
+    let d20 = decode(&pcm(1, 20, vec![0x4F, 0x23, 0x01]), 1).unwrap();
+    assert_eq!(d20.header.format.encoding, Encoding::I24);
+    assert_eq!(d20.header.format.valid_bits, 20);
+    assert_eq!(d20.samples, [0x012340 as f32 / 8_388_608.0]);
+
+    let ext24_in_32 = riff(&[
+        chunk(b"fmt ", fmt_ext(1, 48_000, 32, 24, 22, guid(1))),
+        chunk(b"data", 0x4000_00FFi32.to_le_bytes().to_vec()),
+    ]);
+    let d24_32 = decode(&ext24_in_32, 1).unwrap();
+    assert_eq!(d24_32.header.format.encoding, Encoding::I32);
+    assert_eq!(d24_32.header.format.valid_bits, 24);
+    assert_eq!(d24_32.samples, [0.5]);
 }
 
 /// WAVE_FORMAT_EXTENSIBLE (tag 0xFFFE): the body must be at least 40 bytes, `cbSize` at least 22, the valid bits at
@@ -293,8 +374,8 @@ fn wave_format_extensible() {
     assert_eq!(d.header.format.valid_bits, 12);
     assert_eq!(
         d.samples[0],
-        f32::from(0x1234i16) / 32_768.0,
-        "valid bits don't mask the sample"
+        f32::from(0x1230i16) / 32_768.0,
+        "valid bits mask unused low bits"
     );
     assert_eq!(
         ok(fmt_ext(1, 48_000, 32, 32, 22, guid(3)))

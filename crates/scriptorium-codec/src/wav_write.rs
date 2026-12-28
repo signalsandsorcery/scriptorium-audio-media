@@ -8,9 +8,11 @@ use crate::Encoding;
 const MAX_CHANNELS: usize = 8;
 const MAX_SAMPLE_RATE: u32 = 1_536_000;
 
-/// At most 32 bytes per frame, so the sound stays within 2^63 bytes and no
-/// size in a header can overflow a `u64`.
+/// At most 32 bytes per frame at `MAX_FRAMES`, or `MAX_DATA_BYTES / frame_bytes`
+/// for 64-bit float, so the sound stays within 2^63 bytes and no size in a header
+/// can overflow a `u64`.
 const MAX_FRAMES: u64 = 1 << 58;
+const MAX_DATA_BYTES: u64 = 1 << 63;
 
 /// Body of a `ds64` chunk with an empty table, and of the `JUNK` chunk that
 /// holds its place.
@@ -42,8 +44,12 @@ pub enum SampleFormat {
     I16,
     /// 24-bit signed, little-endian, in three bytes.
     I24,
+    /// 32-bit signed, little-endian.
+    I32,
     /// 32-bit float, little-endian.
     F32,
+    /// 64-bit float, little-endian.
+    F64,
 }
 
 impl SampleFormat {
@@ -52,9 +58,41 @@ impl SampleFormat {
             Self::U8 => 1,
             Self::I16 => 2,
             Self::I24 => 3,
-            Self::F32 => 4,
+            Self::I32 | Self::F32 => 4,
+            Self::F64 => 8,
         }
     }
+
+    /// Whether samples are stored as IEEE 754 floating-point values (`F32` or `F64`).
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+}
+
+/// Standard Microsoft / ITU `dwChannelMask` speaker assignment for `channels` channels (`0` for 1, 2, or > 8).
+pub const fn default_channel_mask(channels: u16) -> u32 {
+    match channels {
+        3 => 0x7,
+        4 => 0x33,
+        5 => 0x37,
+        6 => 0x3F,
+        7 => 0x13F,
+        8 => 0x63F,
+        _ => 0,
+    }
+}
+
+/// Quantization dithering mode for integer WAV encoding (`U8`, `I16`, `I24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Dither {
+    /// No dither: deterministic round-to-nearest, ties to even.
+    #[default]
+    None,
+    /// Deterministic triangular probability density function (TPDF) dither.
+    Tpdf {
+        /// Initial 64-bit PRNG seed.
+        seed: u64,
+    },
 }
 
 /// Picks the format that stores a decoded file at its own depth.
@@ -66,8 +104,12 @@ impl TryFrom<Encoding> for SampleFormat {
             Encoding::U8 => Ok(Self::U8),
             Encoding::I16 => Ok(Self::I16),
             Encoding::I24 => Ok(Self::I24),
+            Encoding::I32 => Ok(Self::I32),
             Encoding::F32 => Ok(Self::F32),
-            Encoding::I8 | Encoding::I32 | Encoding::F64 => Err(EncodeError::UnsupportedEncoding),
+            Encoding::F64 => Ok(Self::F64),
+            Encoding::I8 | Encoding::ALaw | Encoding::MuLaw => {
+                Err(EncodeError::UnsupportedEncoding)
+            }
         }
     }
 }
@@ -192,9 +234,21 @@ pub fn encode_wav<C: AsRef<[f32]>>(
     sample_rate: u32,
     format: SampleFormat,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_wav_with_dither(channels, sample_rate, format, Dither::None)
+}
+
+/// Makes a whole WAV file in memory with optional TPDF dithering for `U8`, `I16`, and `I24`.
+///
+/// With [`Dither::None`], this produces the exact same bytes as [`encode_wav`].
+pub fn encode_wav_with_dither<C: AsRef<[f32]>>(
+    channels: &[C],
+    sample_rate: u32,
+    format: SampleFormat,
+    dither: Dither,
+) -> Result<Vec<u8>, EncodeError> {
     let spec = Spec::new(channels.len(), sample_rate, format)?;
     let planar = Planar::new(channels)?;
-    if planar.frames as u64 > MAX_FRAMES {
+    if planar.frames as u64 > spec.max_frames() {
         return Err(EncodeError::TooLong);
     }
     let header = spec.header(planar.frames as u64, false);
@@ -213,7 +267,16 @@ pub fn encode_wav<C: AsRef<[f32]>>(
     file.extend_from_slice(header.as_bytes());
     // The closing byte, if there is one, is the last of these zeros.
     file.resize(total, 0);
-    write_samples(planar.channels(), format, &mut file[header.len..data_end]);
+    let mut rng = match dither {
+        Dither::None => None,
+        Dither::Tpdf { seed } => Some(seed),
+    };
+    write_samples(
+        planar.channels(),
+        format,
+        rng.as_mut(),
+        &mut file[header.len..data_end],
+    );
     Ok(file)
 }
 
@@ -245,6 +308,7 @@ pub fn encode_wav<C: AsRef<[f32]>>(
 pub struct WavStream {
     spec: Spec,
     frames: u64,
+    dither_state: Option<u64>,
 }
 
 impl WavStream {
@@ -256,7 +320,32 @@ impl WavStream {
     /// 1,536,000 Hz.
     pub fn new(channels: u16, sample_rate: u32, format: SampleFormat) -> Result<Self, EncodeError> {
         let spec = Spec::new(usize::from(channels), sample_rate, format)?;
-        Ok(Self { spec, frames: 0 })
+        Ok(Self {
+            spec,
+            frames: 0,
+            dither_state: None,
+        })
+    }
+
+    /// Enables deterministic TPDF dithering seeded from `seed` for `U8`, `I16`, and `I24`.
+    pub fn with_dither(mut self, seed: u64) -> Self {
+        self.dither_state = Some(seed);
+        self
+    }
+
+    /// Sets the quantization [`Dither`] mode on this stream.
+    pub fn with_dither_mode(mut self, dither: Dither) -> Self {
+        self.dither_state = match dither {
+            Dither::None => None,
+            Dither::Tpdf { seed } => Some(seed),
+        };
+        self
+    }
+
+    /// Sets the `WAVE_FORMAT_EXTENSIBLE` `dwChannelMask` written when `channels > 2`.
+    pub fn with_channel_mask(mut self, channel_mask: u32) -> Self {
+        self.spec.channel_mask = channel_mask;
+        self
     }
 
     /// Bytes that one frame, a sample for every channel, takes in the file.
@@ -284,7 +373,7 @@ impl WavStream {
     /// The header for a file of `frames` frames, whatever has been encoded. For a program that encodes and writes at
     /// different times, or repairs a file.
     pub fn header_for(&self, frames: u64) -> WavHeader {
-        self.spec.header(frames.min(MAX_FRAMES), true)
+        self.spec.header(frames.min(self.spec.max_frames()), true)
     }
 
     /// Encodes a block into the start of `out` and returns its length in
@@ -312,14 +401,19 @@ impl WavStream {
         let frames = self
             .frames
             .checked_add(planar.frames as u64)
-            .filter(|&frames| frames <= MAX_FRAMES)
+            .filter(|&frames| frames <= self.spec.max_frames())
             .ok_or(EncodeError::TooLong)?;
         let needed = self.spec.data_len(planar.frames)?;
         let given = out.len();
         let out = out
             .get_mut(..needed)
             .ok_or(EncodeError::BufferTooSmall { needed, given })?;
-        write_samples(planar.channels(), self.spec.format, out);
+        write_samples(
+            planar.channels(),
+            self.spec.format,
+            self.dither_state.as_mut(),
+            out,
+        );
         self.frames = frames;
         Ok(needed)
     }
@@ -339,6 +433,7 @@ struct Spec {
     channels: usize,
     sample_rate: u32,
     format: SampleFormat,
+    channel_mask: u32,
 }
 
 impl Spec {
@@ -353,11 +448,16 @@ impl Spec {
             channels,
             sample_rate,
             format,
+            channel_mask: 0,
         })
     }
 
     fn bytes_per_frame(&self) -> usize {
         self.channels * self.format.bytes()
+    }
+
+    fn max_frames(&self) -> u64 {
+        MAX_FRAMES.min(MAX_DATA_BYTES / self.bytes_per_frame() as u64)
     }
 
     fn data_len(&self, frames: usize) -> Result<usize, EncodeError> {
@@ -366,10 +466,10 @@ impl Spec {
             .ok_or(EncodeError::TooLong)
     }
 
-    /// Builds the header for `frames`, which is at most `MAX_FRAMES`. With
+    /// Builds the header for `frames`, which is at most `self.max_frames()`. With
     /// `reserve`, a RIFF header keeps room for a `ds64` chunk.
     fn header(&self, frames: u64, reserve: bool) -> WavHeader {
-        let float = self.format == SampleFormat::F32;
+        let float = self.format.is_float();
         let extensible = self.channels > 2;
         let fmt_body: u32 = match (extensible, float) {
             (true, _) => 40,
@@ -427,7 +527,7 @@ impl Spec {
         if extensible {
             h.put_u16(22); // Bytes that follow in this chunk.
             h.put_u16(bits);
-            h.put_u32(0); // No speaker positions.
+            h.put_u32(self.channel_mask);
             h.put_u16(tag);
             h.put(&GUID_TAIL);
         } else if float {
@@ -481,7 +581,30 @@ impl<'a> Planar<'a> {
     }
 }
 
-fn write_samples(channels: &[&[f32]], format: SampleFormat, out: &mut [u8]) {
+fn write_samples(
+    channels: &[&[f32]],
+    format: SampleFormat,
+    dither_state: Option<&mut u64>,
+    out: &mut [u8],
+) {
+    if let Some(state) = dither_state {
+        match format {
+            SampleFormat::U8 => interleave_dither(channels, state, out, |s, rng| {
+                [(quantize_tpdf::<8>(s, rng) + 128) as u8]
+            }),
+            SampleFormat::I16 => interleave_dither(channels, state, out, |s, rng| {
+                (quantize_tpdf::<16>(s, rng) as i16).to_le_bytes()
+            }),
+            SampleFormat::I24 => interleave_dither(channels, state, out, |s, rng| {
+                let [a, b, c, _] = quantize_tpdf::<24>(s, rng).to_le_bytes();
+                [a, b, c]
+            }),
+            SampleFormat::I32 => interleave(channels, out, |s| quantize::<32>(s).to_le_bytes()),
+            SampleFormat::F32 => interleave(channels, out, |s| finite_bits(s).to_le_bytes()),
+            SampleFormat::F64 => interleave(channels, out, |s| finite_f64_bits(s).to_le_bytes()),
+        }
+        return;
+    }
     match format {
         SampleFormat::U8 => interleave(channels, out, |s| [(quantize::<8>(s) + 128) as u8]),
         SampleFormat::I16 => {
@@ -491,7 +614,26 @@ fn write_samples(channels: &[&[f32]], format: SampleFormat, out: &mut [u8]) {
             let [a, b, c, _] = quantize::<24>(s).to_le_bytes();
             [a, b, c]
         }),
+        SampleFormat::I32 => interleave(channels, out, |s| quantize::<32>(s).to_le_bytes()),
         SampleFormat::F32 => interleave(channels, out, |s| finite_bits(s).to_le_bytes()),
+        SampleFormat::F64 => interleave(channels, out, |s| finite_f64_bits(s).to_le_bytes()),
+    }
+}
+
+/// Frame-major interleaving so streaming TPDF dither is invariant to block boundaries
+/// for every channel count.
+fn interleave_dither<const N: usize>(
+    channels: &[&[f32]],
+    state: &mut u64,
+    out: &mut [u8],
+    convert: impl Fn(f32, &mut u64) -> [u8; N],
+) {
+    let frame_bytes = N * channels.len();
+    for (f, frame) in out.chunks_exact_mut(frame_bytes).enumerate() {
+        for (c, channel) in channels.iter().enumerate() {
+            let start = c * N;
+            frame[start..start + N].copy_from_slice(&convert(channel[f], state));
+        }
     }
 }
 
@@ -529,6 +671,34 @@ fn quantize<const BITS: u32>(sample: f32) -> i32 {
     (scaled + ROUND).to_bits() as u32 as i32
 }
 
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn tpdf_noise(state: &mut u64) -> f64 {
+    const INV_2_53: f64 = 1.0 / ((1_u64 << 53) as f64);
+    let u1 = (splitmix64(state) >> 11) as f64 * INV_2_53;
+    let u2 = (splitmix64(state) >> 11) as f64 * INV_2_53;
+    u1 - u2
+}
+
+#[inline]
+fn quantize_tpdf<const BITS: u32>(sample: f32, state: &mut u64) -> i32 {
+    let noise = tpdf_noise(state);
+    if sample.is_nan() {
+        return 0;
+    }
+    let full_scale = f64::from(1_u32 << (BITS - 1));
+    let scaled = (f64::from(sample) * full_scale + noise).clamp(-full_scale, full_scale - 1.0);
+    (scaled + ROUND).to_bits() as u32 as i32
+}
+
 /// The sample's own bits, or those of 0.0 for NaN and infinity.
 #[inline]
 fn finite_bits(sample: f32) -> u32 {
@@ -537,16 +707,28 @@ fn finite_bits(sample: f32) -> u32 {
     if bits & EXPONENT == EXPONENT { 0 } else { bits }
 }
 
+/// The sample widened to `f64` bits, or `+0.0` for NaN and infinity.
+#[inline]
+fn finite_f64_bits(sample: f32) -> u64 {
+    if sample.is_finite() {
+        f64::from(sample).to_bits()
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Container, DecodeError, Decoded, Source, decode, parse_header};
 
-    const FORMATS: [SampleFormat; 4] = [
+    const FORMATS: [SampleFormat; 6] = [
         SampleFormat::U8,
         SampleFormat::I16,
         SampleFormat::I24,
+        SampleFormat::I32,
         SampleFormat::F32,
+        SampleFormat::F64,
     ];
 
     fn u16_at(bytes: &[u8], at: usize) -> u16 {
@@ -961,12 +1143,14 @@ mod tests {
         assert!(WavStream::new(u16::MAX, 48_000, f).is_err());
         assert!(WavStream::new(8, MAX_SAMPLE_RATE, SampleFormat::F32).is_ok());
         assert!(WavStream::new(1, 1, f).is_ok());
-        for encoding in [Encoding::I8, Encoding::I32, Encoding::F64] {
+        for encoding in [Encoding::I8, Encoding::ALaw, Encoding::MuLaw] {
             assert_eq!(
                 SampleFormat::try_from(encoding),
                 Err(EncodeError::UnsupportedEncoding)
             );
         }
+        assert_eq!(SampleFormat::try_from(Encoding::I32), Ok(SampleFormat::I32));
+        assert_eq!(SampleFormat::try_from(Encoding::F64), Ok(SampleFormat::F64));
     }
 
     #[test]
@@ -1014,6 +1198,129 @@ mod tests {
             Err(EncodeError::TooLong)
         );
         assert_eq!(stream.frames(), MAX_FRAMES);
+
+        // 8-channel F64 (64 bytes/frame) caps at 2^57 frames so data_size <= 2^63.
+        let mut stream64 = stream_at(8, SampleFormat::F64, 1 << 57);
+        assert_eq!(u64_at(stream64.header().as_bytes(), 28), 1 << 63);
+        let mut out64 = [0; 64];
+        assert_eq!(
+            stream64.encode(&[[0.0_f32]; 8], &mut out64),
+            Err(EncodeError::TooLong)
+        );
+    }
+
+    #[test]
+    fn i32_and_f64_formats_and_channel_masks() {
+        let samples = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+        ];
+        let wav_i32 = encode_wav(&[samples], 48_000, SampleFormat::I32).unwrap();
+        let d_i32 = decoded(&wav_i32);
+        assert_eq!(d_i32.header.format.encoding, Encoding::I32);
+        assert_eq!(d_i32.channel(0), &[0.0, 1.0, -1.0, 0.5, -0.5, 1.0, -1.0]);
+
+        let wav_f64 = encode_wav(&[samples], 48_000, SampleFormat::F64).unwrap();
+        assert_eq!(&wav_f64[38..42], b"fact");
+        let d_f64 = decoded(&wav_f64);
+        assert_eq!(d_f64.header.format.encoding, Encoding::F64);
+        assert_eq!(d_f64.channel(0), &[0.0, 0.0, 0.0, 0.5, -0.5, 1.0, -1.0]);
+
+        for (ch, want_mask) in [
+            (1u16, 0u32),
+            (2, 0),
+            (3, 0x7),
+            (4, 0x33),
+            (5, 0x37),
+            (6, 0x3F),
+            (7, 0x13F),
+            (8, 0x63F),
+            (9, 0),
+        ] {
+            assert_eq!(default_channel_mask(ch), want_mask);
+        }
+
+        let stream = WavStream::new(6, 48_000, SampleFormat::I24)
+            .unwrap()
+            .with_channel_mask(default_channel_mask(6));
+        let h = stream.header();
+        // RIFF(12) + JUNK(36) = 48; fmt body starts at 56, dwChannelMask at 56 + 20 = 76.
+        assert_eq!(u32_at(h.as_bytes(), 76), 0x3F);
+    }
+
+    #[test]
+    fn tpdf_dither_is_deterministic_zero_mean_and_block_invariant() {
+        // Sub-LSB DC signal (+0.25 LSB at 16-bit): undithered rounds every sample to 0,
+        // while TPDF dither averages accurately to +0.25 LSB without bias.
+        let quarter_lsb = 0.25_f32 / 32_768.0;
+        let signal = vec![quarter_lsb; 16_384];
+        let undithered = encode_wav(&[&signal[..]], 48_000, SampleFormat::I16).unwrap();
+        let d_plain = decoded(&undithered);
+        assert!(d_plain.channel(0).iter().all(|&s| s == 0.0));
+
+        let dither = Dither::Tpdf {
+            seed: 0x1234_5678_9ABC_DEF0,
+        };
+        let dithered_a =
+            encode_wav_with_dither(&[&signal[..]], 48_000, SampleFormat::I16, dither).unwrap();
+        let dithered_b =
+            encode_wav_with_dither(&[&signal[..]], 48_000, SampleFormat::I16, dither).unwrap();
+        assert_eq!(dithered_a, dithered_b, "must be deterministic");
+        assert_ne!(dithered_a, undithered);
+
+        let d_tpdf = decoded(&dithered_a);
+        let mean_lsb: f64 = d_tpdf
+            .channel(0)
+            .iter()
+            .map(|&s| f64::from(s) * 32_768.0)
+            .sum::<f64>()
+            / signal.len() as f64;
+        assert!(
+            (mean_lsb - 0.25).abs() < 0.03,
+            "expected mean near 0.25 LSB, got {mean_lsb}"
+        );
+
+        // Multi-channel streaming TPDF must be 100% invariant to arbitrary block sizes!
+        for format in [SampleFormat::U8, SampleFormat::I16, SampleFormat::I24] {
+            for channels in [1usize, 2, 5] {
+                let input: Vec<Vec<f32>> = (0..channels)
+                    .map(|c| {
+                        (0..113)
+                            .map(|i| ((i * 7 + c * 13) as f32 * 0.03).sin() * 0.5)
+                            .collect()
+                    })
+                    .collect();
+                let seed = 42;
+                let whole =
+                    encode_wav_with_dither(&input, 48_000, format, Dither::Tpdf { seed }).unwrap();
+
+                let mut stream = WavStream::new(channels as u16, 48_000, format)
+                    .unwrap()
+                    .with_dither(seed);
+                let mut streamed_data = Vec::new();
+                let mut buf = vec![0u8; 64 * stream.bytes_per_frame()];
+                let mut at = 0;
+                for step in [3, 0, 17, 64, 28, 1] {
+                    let slice: Vec<&[f32]> = input.iter().map(|c| &c[at..at + step]).collect();
+                    let n = stream.encode(&slice, &mut buf).unwrap();
+                    streamed_data.extend_from_slice(&buf[..n]);
+                    at += step;
+                }
+                assert_eq!(at, 113);
+                let (_, closing) = stream.finish();
+                streamed_data.extend_from_slice(closing);
+                let whole_data = &whole[whole.len() - streamed_data.len()..];
+                assert_eq!(
+                    streamed_data, whole_data,
+                    "streaming dither differed for {format:?}, {channels} ch"
+                );
+            }
+        }
     }
 
     /// `cargo test --release speed -- --ignored --nocapture`

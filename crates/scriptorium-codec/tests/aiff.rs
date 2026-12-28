@@ -248,8 +248,8 @@ fn the_sample_size_sets_the_container() {
     let d = decode(&file(None, 1, 12, &[0x12, 0x3f]), 2).unwrap();
     assert_eq!(
         d.samples,
-        [f32::from(0x123fi16) / 32_768.0],
-        "the low 4 bits aren't masked"
+        [f32::from(0x1230i16) / 32_768.0],
+        "the low 4 unused bits are masked"
     );
     assert_eq!(
         err(&file(None, 1, 0, &[0; 4])),
@@ -307,12 +307,12 @@ fn floats() {
     }
 }
 
-/// The compression types: `NONE`, `twos`, `sowt`, `fl32`, `FL32`, `fl64`, `FL64`. Every other is refused, its four
-/// bytes as a big-endian tag. AIFF (not AIFF-C) has no compression field: `NONE`.
+/// The compression types: `NONE`, `twos`, `sowt`, `raw ` (1..=8), `in24` (24), `in32` (32),
+/// `fl32`, `FL32`, `fl64`, `FL64`, `alaw`, `ALAW`, `ulaw`, `ULAW`. Every other is refused.
 #[test]
 fn the_compression_types() {
     for c in [
-        b"ulaw", b"alaw", b"ima4", b"MAC3", b"raw ", b"in24", b"none", b"SOWT", b"Fl32",
+        b"ima4", b"MAC3", b"raw ", b"in24", b"in32", b"none", b"SOWT", b"Fl32",
     ] {
         assert_eq!(
             err(&file(Some(c), 1, 16, &[0; 4])),
@@ -322,6 +322,44 @@ fn the_compression_types() {
             },
             "{c:?}"
         );
+    }
+    let d_raw = decode(&file(Some(b"raw "), 1, 8, &[0, 128, 192]), 1).unwrap();
+    assert_eq!(d_raw.header.format.encoding, Encoding::U8);
+    assert_eq!(d_raw.samples, [-1.0, 0.0, 0.5]);
+
+    let d_in24 = decode(&file(Some(b"in24"), 1, 24, &[0x40, 0x00, 0x00]), 1).unwrap();
+    assert_eq!(d_in24.header.format.encoding, Encoding::I24);
+    assert_eq!(d_in24.samples, [0.5]);
+
+    let d_in32 = decode(&file(Some(b"in32"), 1, 32, &[0x40, 0x00, 0x00, 0x00]), 1).unwrap();
+    assert_eq!(d_in32.header.format.encoding, Encoding::I32);
+    assert_eq!(d_in32.samples, [0.5]);
+
+    for tag in [b"alaw", b"ALAW"] {
+        let f = form_with(
+            b"AIFC",
+            None,
+            &[
+                chunk(b"COMM", comm(1, 2, 16, ext(8_000.0), Some(tag))),
+                chunk(b"SSND", ssnd(0, 0, &[0xD5, 0xAA])),
+            ],
+        );
+        let d = decode(&f, 1).unwrap();
+        assert_eq!(d.header.format.encoding, Encoding::ALaw);
+        assert_eq!(d.samples, [8.0 / 32_768.0, 32256.0 / 32_768.0]);
+    }
+    for tag in [b"ulaw", b"ULAW"] {
+        let f = form_with(
+            b"AIFC",
+            None,
+            &[
+                chunk(b"COMM", comm(1, 2, 16, ext(8_000.0), Some(tag))),
+                chunk(b"SSND", ssnd(0, 0, &[0xFF, 0x80])),
+            ],
+        );
+        let d = decode(&f, 1).unwrap();
+        assert_eq!(d.header.format.encoding, Encoding::MuLaw);
+        assert_eq!(d.samples, [0.0, 32124.0 / 32_768.0]);
     }
     let d = decode(&file(None, 1, 16, &[0; 4]), 2).unwrap();
     assert_eq!(d.header.format.container, Container::Aiff);

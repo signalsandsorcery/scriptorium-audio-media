@@ -18,12 +18,19 @@ use std::io::ErrorKind;
 #[cfg(feature = "flac")]
 pub mod flac;
 mod load;
+mod metadata;
 mod outline;
 pub mod qoa;
 mod wav_write;
 pub use load::{Limits, Loaded, Loader, Refused};
+pub use metadata::{
+    AudioMetadata, BroadcastInfo, CuePoint, LoopKind, SampleLoop, SamplerInfo, parse_metadata,
+};
 pub use outline::extend_outline;
-pub use wav_write::{EncodeError, SampleFormat, WavHeader, WavStream, encode_wav};
+pub use wav_write::{
+    Dither, EncodeError, SampleFormat, WavHeader, WavStream, default_channel_mask, encode_wav,
+    encode_wav_with_dither,
+};
 
 /// The most channels a file may have.
 pub const MAX_CHANNELS: u16 = 8;
@@ -40,10 +47,12 @@ pub const FIXED_TO_FLOAT: f32 = 1.0 / 2_147_483_648.0;
 const MAX_FRAME_BYTES: usize = MAX_CHANNELS as usize * 8;
 
 /// Where the first chunk's header starts, in every container.
-const FIRST_CHUNK: u64 = 12;
+pub(crate) const FIRST_CHUNK: u64 = 12;
 
 const TAG_PCM: u16 = 1;
 const TAG_FLOAT: u16 = 3;
+const TAG_ALAW: u16 = 6;
+const TAG_MULAW: u16 = 7;
 const TAG_EXTENSIBLE: u16 = 0xFFFE;
 /// The last 14 bytes of the PCM and IEEE-float sub-format GUIDs.
 const SUBTYPE_TAIL: [u8; 14] = [
@@ -72,7 +81,7 @@ pub enum Container {
 /// How one sample is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
-    /// 8-bit, offset by 128 (WAV).
+    /// 8-bit, offset by 128 (WAV, AIFF-C `raw `).
     U8,
     /// 8-bit, signed (AIFF).
     I8,
@@ -86,13 +95,17 @@ pub enum Encoding {
     F32,
     /// 64-bit float.
     F64,
+    /// 8-bit ITU-T G.711 A-law.
+    ALaw,
+    /// 8-bit ITU-T G.711 mu-law.
+    MuLaw,
 }
 
 impl Encoding {
     /// Bytes per sample.
     pub const fn bytes(self) -> usize {
         match self {
-            Encoding::U8 | Encoding::I8 => 1,
+            Encoding::U8 | Encoding::I8 | Encoding::ALaw | Encoding::MuLaw => 1,
             Encoding::I16 => 2,
             Encoding::I24 => 3,
             Encoding::I32 | Encoding::F32 => 4,
@@ -128,7 +141,7 @@ pub struct Format {
     pub channels: u16,
     /// In Hz.
     pub sample_rate: f64,
-    /// The declared significant bits. Recorded only: samples are never masked.
+    /// The declared significant bits. For signed integers narrower than their container, lower bits are masked to zero.
     pub valid_bits: u16,
 }
 
@@ -315,20 +328,20 @@ impl Source for SliceSource<'_> {
 // Field readers. Callers pass fixed-size buffers and offsets inside them.
 // ---------------------------------------------------------------------------------------------
 
-fn take<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+pub(crate) fn take<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
     let mut out = [0u8; N];
     out.copy_from_slice(&b[at..at + N]);
     out
 }
 
-fn u16_at(b: &[u8], at: usize, endian: Endian) -> u16 {
+pub(crate) fn u16_at(b: &[u8], at: usize, endian: Endian) -> u16 {
     match endian {
         Endian::Little => u16::from_le_bytes(take(b, at)),
         Endian::Big => u16::from_be_bytes(take(b, at)),
     }
 }
 
-fn u32_at(b: &[u8], at: usize, endian: Endian) -> u32 {
+pub(crate) fn u32_at(b: &[u8], at: usize, endian: Endian) -> u32 {
     match endian {
         Endian::Little => u32::from_le_bytes(take(b, at)),
         Endian::Big => u32::from_be_bytes(take(b, at)),
@@ -393,20 +406,20 @@ fn checked_channels(channels: u16) -> Result<u16, DecodeError> {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Chunk {
-    id: [u8; 4],
-    size: u64,
+pub(crate) struct Chunk {
+    pub(crate) id: [u8; 4],
+    pub(crate) size: u64,
     /// Where the body starts; never past the container's end.
-    body: u64,
+    pub(crate) body: u64,
 }
 
 impl Chunk {
-    fn bad(&self, why: &'static str) -> DecodeError {
+    pub(crate) fn bad(&self, why: &'static str) -> DecodeError {
         DecodeError::BadChunk { id: self.id, why }
     }
 
     /// Reads the body's first bytes into `buf`, which must all lie before the container's end.
-    fn read_start(
+    pub(crate) fn read_start(
         &self,
         src: &mut impl Source,
         end: u64,
@@ -419,7 +432,7 @@ impl Chunk {
     }
 }
 
-struct Walker {
+pub(crate) struct Walker {
     next: u64,
     end: u64,
     walked: usize,
@@ -429,7 +442,7 @@ struct Walker {
 }
 
 impl Walker {
-    fn new(end: u64, endian: Endian, long_data: Option<u64>) -> Walker {
+    pub(crate) fn new(end: u64, endian: Endian, long_data: Option<u64>) -> Walker {
         Walker {
             next: FIRST_CHUNK,
             end,
@@ -440,7 +453,7 @@ impl Walker {
     }
 
     /// The next chunk, or `None` once no chunk header fits before the container's end.
-    fn step(&mut self, src: &mut impl Source) -> Result<Option<Chunk>, DecodeError> {
+    pub(crate) fn step(&mut self, src: &mut impl Source) -> Result<Option<Chunk>, DecodeError> {
         let body = match self.next.checked_add(8) {
             Some(body) if body <= self.end => body,
             _ => return Ok(None),
@@ -468,7 +481,7 @@ impl Walker {
 }
 
 /// The container's end, clamped to the file, and whether its declared size disagrees with the file's.
-fn container_end(declared: u64, file_len: u64) -> (u64, bool) {
+pub(crate) fn container_end(declared: u64, file_len: u64) -> (u64, bool) {
     match declared.checked_add(8) {
         Some(end) => (end.min(file_len), end != file_len),
         None => (file_len, true),
@@ -506,7 +519,7 @@ pub fn parse_header(src: &mut impl Source) -> Result<Header, DecodeError> {
 /// The 64-bit RIFF and data sizes from the `ds64` chunk, which must come first.
 ///
 /// The walk then starts over from this chunk, so it counts towards `MAX_CHUNKS`.
-fn read_ds64(src: &mut impl Source) -> Result<(u64, u64), DecodeError> {
+pub(crate) fn read_ds64(src: &mut impl Source) -> Result<(u64, u64), DecodeError> {
     // The container's real end isn't known yet, so the file's end is the bound.
     let file_len = src.len();
     let first = Walker::new(file_len, Endian::Little, None)
@@ -625,13 +638,20 @@ fn read_fmt(
         tag = u16_at(&body, 24, LE);
     }
 
+    let aligned = u32::from(block_align) == u32::from(channels) * u32::from(bits.div_ceil(8));
     let encoding = match (tag, bits) {
         (TAG_PCM, 8) => Encoding::U8,
         (TAG_PCM, 16) => Encoding::I16,
         (TAG_PCM, 24) => Encoding::I24,
         (TAG_PCM, 32) => Encoding::I32,
+        (TAG_PCM, 1..=7) if aligned => Encoding::U8,
+        (TAG_PCM, 9..=15) if aligned => Encoding::I16,
+        (TAG_PCM, 17..=23) if aligned => Encoding::I24,
+        (TAG_PCM, 25..=31) if aligned => Encoding::I32,
         (TAG_FLOAT, 32) => Encoding::F32,
         (TAG_FLOAT, 64) => Encoding::F64,
+        (TAG_ALAW, 8) => Encoding::ALaw,
+        (TAG_MULAW, 8) => Encoding::MuLaw,
         _ => {
             return Err(DecodeError::UnsupportedEncoding {
                 tag: u32::from(tag),
@@ -766,8 +786,13 @@ fn read_comm(
     let (encoding, endian) = match &compression {
         b"NONE" | b"twos" => (integer, Endian::Big),
         b"sowt" => (integer, Endian::Little),
+        b"raw " => ((1..=8).contains(&bits).then_some(Encoding::U8), Endian::Big),
+        b"in24" => ((bits == 24).then_some(Encoding::I24), Endian::Big),
+        b"in32" => ((bits == 32).then_some(Encoding::I32), Endian::Big),
         b"fl32" | b"FL32" => (Some(Encoding::F32), Endian::Big),
         b"fl64" | b"FL64" => (Some(Encoding::F64), Endian::Big),
+        b"alaw" | b"ALAW" => (Some(Encoding::ALaw), Endian::Big),
+        b"ulaw" | b"ULAW" => (Some(Encoding::MuLaw), Endian::Big),
         _ => (None, Endian::Big),
     };
     let encoding = encoding.ok_or(DecodeError::UnsupportedEncoding {
@@ -811,6 +836,48 @@ fn read_ssnd(src: &mut impl Source, chunk: &Chunk, end: u64) -> Result<SoundData
 // ---------------------------------------------------------------------------------------------
 // Sample conversion
 // ---------------------------------------------------------------------------------------------
+
+/// ITU-T G.711 A-law expansion to 16-bit signed linear PCM (`[-32256, 32256]`).
+const fn expand_alaw(byte: u8) -> i16 {
+    let a = (byte ^ 0x55) as i32;
+    let exp = (a >> 4) & 0x07;
+    let mant = a & 0x0F;
+    let mag = if exp == 0 {
+        (mant << 4) + 8
+    } else {
+        ((mant << 4) + 0x108) << (exp - 1)
+    };
+    (if (a & 0x80) != 0 { mag } else { -mag }) as i16
+}
+
+/// ITU-T G.711 mu-law expansion to 16-bit signed linear PCM (`[-32124, 32124]`).
+const fn expand_mulaw(byte: u8) -> i16 {
+    let u = (byte ^ 0xFF) as i32;
+    let exp = (u >> 4) & 0x07;
+    let mant = u & 0x0F;
+    let mag = (((mant << 3) + 0x84) << exp) - 0x84;
+    (if (u & 0x80) != 0 { -mag } else { mag }) as i16
+}
+
+const ALAW_TABLE: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = expand_alaw(i as u8) as f32 / 32_768.0;
+        i += 1;
+    }
+    table
+};
+
+const MULAW_TABLE: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = expand_mulaw(i as u8) as f32 / 32_768.0;
+        i += 1;
+    }
+    table
+};
 
 /// A left-justified 32-bit sample as `f32`. The cast rounds to nearest, ties to even, and is exact for
 /// samples of up to 24 bits. The product is always exact.
@@ -954,7 +1021,18 @@ fn convert_whole(format: &Format, src: &[u8], channel: usize, out: &mut [f32]) -
 
 /// Converts one channel of the whole frames in `src`. `channel` must be below the format's channels.
 fn convert_channel(format: &Format, src: &[u8], channel: usize, out: &mut [f32]) -> u64 {
-    if convert_whole(format, src, channel, out) {
+    let container_bits = (format.encoding.bytes() * 8) as u16;
+    let mask: u32 = if matches!(
+        format.encoding,
+        Encoding::I16 | Encoding::I24 | Encoding::I32
+    ) && format.valid_bits > 0
+        && format.valid_bits < container_bits
+    {
+        !0u32 << (32 - u32::from(format.valid_bits))
+    } else {
+        !0u32
+    };
+    if mask == !0u32 && convert_whole(format, src, channel, out) {
         return 0;
     }
     let stride = format.frame_bytes();
@@ -969,17 +1047,23 @@ fn convert_channel(format: &Format, src: &[u8], channel: usize, out: &mut [f32])
             fixed(i32::from_le_bytes([0, 0, 0, b]))
         }),
         Encoding::I16 => convert_lane(src, stride, at, endian, out, |[a, b]: [u8; 2]| {
-            fixed(i32::from_le_bytes([0, 0, a, b]))
+            fixed((u32::from_le_bytes([0, 0, a, b]) & mask).cast_signed())
         }),
         Encoding::I24 => convert_lane(src, stride, at, endian, out, |[a, b, c]: [u8; 3]| {
-            fixed(i32::from_le_bytes([0, a, b, c]))
+            fixed((u32::from_le_bytes([0, a, b, c]) & mask).cast_signed())
         }),
         Encoding::I32 => convert_lane(src, stride, at, endian, out, |raw: [u8; 4]| {
-            fixed(i32::from_le_bytes(raw))
+            fixed((u32::from_le_bytes(raw) & mask).cast_signed())
         }),
         Encoding::F32 => convert_lane(src, stride, at, endian, out, f32::from_le_bytes),
         Encoding::F64 => convert_lane(src, stride, at, endian, out, |raw: [u8; 8]| {
             f64::from_le_bytes(raw) as f32
+        }),
+        Encoding::ALaw => convert_lane(src, stride, at, endian, out, |[b]: [u8; 1]| {
+            ALAW_TABLE[usize::from(b)]
+        }),
+        Encoding::MuLaw => convert_lane(src, stride, at, endian, out, |[b]: [u8; 1]| {
+            MULAW_TABLE[usize::from(b)]
         }),
     }
 }
@@ -1177,7 +1261,7 @@ pub fn decode(bytes: &[u8], keep: usize) -> Result<Decoded, DecodeError> {
 mod tests {
     use super::*;
 
-    const ALL_ENCODINGS: [Encoding; 7] = [
+    const ALL_ENCODINGS: [Encoding; 9] = [
         Encoding::U8,
         Encoding::I8,
         Encoding::I16,
@@ -1185,6 +1269,8 @@ mod tests {
         Encoding::I32,
         Encoding::F32,
         Encoding::F64,
+        Encoding::ALaw,
+        Encoding::MuLaw,
     ];
 
     fn pcm_format(encoding: Encoding, endian: Endian, channels: u16) -> Format {
@@ -1249,11 +1335,20 @@ mod tests {
         let top = [le[4], le[5], le[6], le[7]];
         match format.encoding {
             Encoding::U8 => (f32::from(raw[0]) - 128.0) / 128.0,
-            Encoding::I8 | Encoding::I16 | Encoding::I24 | Encoding::I32 => {
-                i32::from_le_bytes(top) as f32 / 2_147_483_648.0
+            Encoding::I8 => i32::from_le_bytes(top) as f32 / 2_147_483_648.0,
+            Encoding::I16 | Encoding::I24 | Encoding::I32 => {
+                let container_bits = (format.encoding.bytes() * 8) as u16;
+                let mask = if format.valid_bits > 0 && format.valid_bits < container_bits {
+                    !0u32 << (32 - u32::from(format.valid_bits))
+                } else {
+                    !0u32
+                };
+                (u32::from_le_bytes(top) & mask).cast_signed() as f32 / 2_147_483_648.0
             }
             Encoding::F32 => f32::from_le_bytes(top),
             Encoding::F64 => f64::from_le_bytes(le) as f32,
+            Encoding::ALaw => expand_alaw(raw[0]) as f32 / 32_768.0,
+            Encoding::MuLaw => expand_mulaw(raw[0]) as f32 / 32_768.0,
         }
     }
 
