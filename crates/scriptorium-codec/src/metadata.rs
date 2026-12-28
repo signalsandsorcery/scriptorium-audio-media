@@ -4,6 +4,7 @@ use crate::{
     Chunk, Container, DecodeError, Endian, FIRST_CHUNK, MAX_CHUNKS, Source, Walker, container_end,
     read_ds64, take, u16_at, u32_at,
 };
+use alloc::{string::String, vec, vec::Vec};
 
 /// Maximum number of loop points or cue points accepted in a single metadata chunk.
 const MAX_ITEMS: usize = 65_536;

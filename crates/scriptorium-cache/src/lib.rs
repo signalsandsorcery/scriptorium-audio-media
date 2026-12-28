@@ -7,12 +7,17 @@
 //!   (local flash/SSD on Desktop/iOS/Android; OPFS `FileSystemSyncAccessHandle` on Web).
 //! - **Priority Range Scheduler:** Coalesces adjacent byte-range requests and prioritizes immediate playhead needs
 //!   ahead of speculative branch prefetching.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::fmt;
+extern crate alloc;
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 /// Identifies a remote or cached audio resource (a stem file or an interleaved container).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -70,7 +75,7 @@ impl fmt::Display for CacheError {
     }
 }
 
-impl std::error::Error for CacheError {}
+impl core::error::Error for CacheError {}
 
 /// L2 persistent chunk storage abstraction (Disk on Desktop/Mobile, OPFS SyncAccessHandle on Web).
 pub trait ChunkStore {
@@ -83,7 +88,7 @@ pub trait ChunkStore {
 /// In-memory [`ChunkStore`] for tests and ephemeral sessions.
 #[derive(Default)]
 pub struct MemoryChunkStore {
-    chunks: HashMap<ChunkKey, Vec<u8>>,
+    chunks: BTreeMap<ChunkKey, Vec<u8>>,
 }
 
 impl ChunkStore for MemoryChunkStore {
@@ -115,7 +120,7 @@ pub struct BlockCache<S: ChunkStore> {
     chunk_bytes: usize,
     max_l1_bytes: usize,
     l1_used_bytes: usize,
-    l1: HashMap<ChunkKey, Vec<u8>>,
+    l1: BTreeMap<ChunkKey, Vec<u8>>,
     lru: VecDeque<ChunkKey>,
     pinned_heads: BTreeSet<ChunkKey>,
     pending_fetches: BTreeMap<ChunkKey, FetchPriority>,
@@ -135,7 +140,7 @@ impl<S: ChunkStore> BlockCache<S> {
             chunk_bytes,
             max_l1_bytes,
             l1_used_bytes: 0,
-            l1: HashMap::new(),
+            l1: BTreeMap::new(),
             lru: VecDeque::new(),
             pinned_heads: BTreeSet::new(),
             pending_fetches: BTreeMap::new(),
@@ -310,6 +315,11 @@ impl<S: ChunkStore> BlockCache<S> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::prelude::v1::*;
+
     use super::*;
 
     #[test]

@@ -1,14 +1,18 @@
 //! Clean-room MIT multichannel 8/12/16/20/24/32-bit FLAC encoder and 4..=32-bit frame-indexed decoder (RFC 9639).
 //! Zero dependencies, `#![forbid(unsafe_code)]`, native and `wasm32-unknown-unknown` ready.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/signalsandsorcery/.github/main/profile/crest.svg",
     html_favicon_url = "https://raw.githubusercontent.com/signalsandsorcery/.github/main/profile/favicon.svg"
 )]
 
+extern crate alloc;
+
 mod md5;
 
-use std::fmt;
+use alloc::{vec, vec::Vec};
+use core::fmt;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 
@@ -109,7 +113,28 @@ impl fmt::Display for FlacError {
     }
 }
 
-impl std::error::Error for FlacError {}
+impl core::error::Error for FlacError {}
+
+/// Pure IEEE-754 `f64::round` (nearest integer, half-way cases away from zero),
+/// bit-identical to `std`'s `f64::round` in `#![no_std]`.
+#[inline]
+fn round_f64(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let sign = bits & (1u64 << 63);
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    if exp < -1 {
+        f64::from_bits(sign)
+    } else if exp == -1 {
+        f64::from_bits(sign | 0x3FF0_0000_0000_0000)
+    } else if exp >= 52 {
+        x
+    } else {
+        let frac_bits = (52 - exp) as u32;
+        let half = 1u64 << (frac_bits - 1);
+        let frac_mask = (1u64 << frac_bits) - 1;
+        f64::from_bits((bits + half) & !frac_mask)
+    }
+}
 
 const CRC8: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -456,7 +481,7 @@ impl Run {
     }
 
     /// The parameters that are tried: two to each side of the mean's size.
-    fn tried(&self) -> std::ops::RangeInclusive<usize> {
+    fn tried(&self) -> core::ops::RangeInclusive<usize> {
         let mean = self.sum / self.count.max(1);
         let size = mean.checked_ilog2().unwrap_or(0) as usize;
         size.saturating_sub(2)..=(size + 2).min(MOST_K)
@@ -594,7 +619,7 @@ struct LpcCandidate {
 /// What the predictor of `N` coefficients leaves over, folded. `None` when some of it does not fit 32 bits.
 fn lpc_residuals<const N: usize>(samples: &[i32], coeffs: &[i32], shift: u8) -> Option<Vec<u32>> {
     // The coefficients in the order of the samples they stand for, the oldest first.
-    let coeffs: [i64; N] = std::array::from_fn(|at| i64::from(coeffs[N - 1 - at]));
+    let coeffs: [i64; N] = core::array::from_fn(|at| i64::from(coeffs[N - 1 - at]));
     let mut wide = false;
     let residuals = samples.array_windows::<N>().zip(&samples[N..]);
     let folded = residuals.map(|(before, &sample)| {
@@ -609,7 +634,7 @@ fn lpc_residuals<const N: usize>(samples: &[i32], coeffs: &[i32], shift: u8) -> 
 
 /// How a block resembles itself 0 to 4 samples later.
 fn autocorrelation(samples: &[i32]) -> [f64; 5] {
-    std::array::from_fn(|lag| {
+    core::array::from_fn(|lag| {
         let later = samples.get(lag..).unwrap_or_default();
         // From the first to the last: another order would round to other sums, and give other files.
         let products = later.iter().zip(samples);
@@ -670,7 +695,7 @@ fn compute_lpc_candidate(
     let scale = (1u64 << shift) as f64;
     let qcoeffs: Vec<i32> = float_coeffs
         .iter()
-        .map(|&c| ((c * scale).round() as i32).clamp(min_q, max_q))
+        .map(|&c| (round_f64(c * scale) as i32).clamp(min_q, max_q))
         .collect();
 
     let folded = match order {
@@ -808,7 +833,7 @@ fn lpc_residuals_64<const N: usize>(
     coeffs: &[i32],
     shift: u8,
 ) -> Option<Vec<u32>> {
-    let coeffs: [i128; N] = std::array::from_fn(|at| i128::from(coeffs[N - 1 - at]));
+    let coeffs: [i128; N] = core::array::from_fn(|at| i128::from(coeffs[N - 1 - at]));
     let mut wide = false;
     let residuals = samples.array_windows::<N>().zip(&samples[N..]);
     let folded = residuals.map(|(before, &sample)| {
@@ -823,7 +848,7 @@ fn lpc_residuals_64<const N: usize>(
 }
 
 fn autocorrelation_64(samples: &[i64]) -> [f64; 5] {
-    std::array::from_fn(|lag| {
+    core::array::from_fn(|lag| {
         let later = samples.get(lag..).unwrap_or_default();
         later
             .iter()
@@ -878,7 +903,7 @@ fn compute_lpc_candidate_64(
     let scale = (1u64 << shift) as f64;
     let qcoeffs: Vec<i32> = float_coeffs
         .iter()
-        .map(|&c| ((c * scale).round() as i32).clamp(min_q, max_q))
+        .map(|&c| (round_f64(c * scale) as i32).clamp(min_q, max_q))
         .collect();
 
     let folded = match order {
@@ -1007,24 +1032,22 @@ pub fn is_silent_tail(interleaved: &[i32], channels: usize, bits_per_sample: u8)
     if frames < 48 {
         return true;
     }
-    let full_scale = match bits_per_sample {
-        8 => 128.0_f64,
-        12 => 2_048.0_f64,
-        16 => 32_768.0_f64,
-        20 => 524_288.0_f64,
-        24 => 8_388_608.0_f64,
-        32 => 2_147_483_648.0_f64,
+    let full_scale: u64 = match bits_per_sample {
+        8 => 128,
+        12 => 2_048,
+        16 => 32_768,
+        20 => 524_288,
+        24 => 8_388_608,
+        32 => 2_147_483_648,
         _ => return false,
     };
     let max_abs = interleaved
         .iter()
-        .map(|s| s.unsigned_abs() as f64)
-        .fold(0.0_f64, f64::max);
-    if max_abs == 0.0 {
-        return true;
-    }
-    let db = 20.0 * (max_abs / full_scale).log10();
-    db < -80.0
+        .map(|s| u64::from(s.unsigned_abs()))
+        .max()
+        .unwrap_or(0);
+    // 20 * log10(max_abs / full_scale) < -80.0  <=>  max_abs / full_scale < 10^-4
+    max_abs.saturating_mul(10_000) < full_scale
 }
 
 /// How a frame names its sample rate (RFC 9639, sections 9.1.2 and 9.1.7): the four bits in its third byte, and for
@@ -1548,7 +1571,7 @@ fn restore<const N: usize>(samples: &mut [i64], coeffs: &[i64; N], shift: u32) {
         return;
     };
     // The last samples, the newest first.
-    let mut before: [i64; N] = std::array::from_fn(|at| first[N - 1 - at]);
+    let mut before: [i64; N] = core::array::from_fn(|at| first[N - 1 - at]);
     for sample in rest {
         let sum: i64 = (0..N).fold(0i64, |acc, at| {
             acc.wrapping_add(coeffs[at].wrapping_mul(before[at]))
@@ -2063,6 +2086,11 @@ pub fn decode_stereo_16(bytes: &[u8], max_frames: u64) -> Result<Decoded16, Flac
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::format;
+
     use super::*;
 
     #[test]
@@ -2214,5 +2242,68 @@ mod tests {
     fn crc_tables_match_known_values() {
         assert_eq!(crc8(b"123456789"), 0xF4);
         assert_eq!(crc16(b"123456789"), 0xFEE8);
+    }
+
+    #[test]
+    fn round_f64_matches_std_bit_for_bit_and_silent_tail_boundaries_hold() {
+        let edges = [
+            0.0_f64,
+            -0.0,
+            0.499_999_999_999_999_94,
+            -0.499_999_999_999_999_94,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            2047.5,
+            -2047.5,
+            4_503_599_627_370_495.5,
+            -4_503_599_627_370_495.5,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for x in edges {
+            let got = round_f64(x);
+            let want = x.round();
+            if x.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "round_f64({x:e})");
+            }
+        }
+        for i in -5_000..=5_000 {
+            for num in [0, 1, 2, 3, 4] {
+                let x = f64::from(i) + f64::from(num) * 0.25;
+                assert_eq!(round_f64(x).to_bits(), x.round().to_bits(), "{x}");
+            }
+        }
+
+        // Exact -80 dBFS boundary at every supported bit depth (48 frames).
+        for (bps, silent_max, audible_min) in [
+            (8u8, 0i32, 1i32),
+            (12, 0, 1),
+            (16, 3, 4),
+            (20, 52, 53),
+            (24, 838, 839),
+            (32, 214_748, 214_749),
+        ] {
+            let mut buf = alloc::vec![0i32; 48];
+            buf[23] = silent_max;
+            assert!(is_silent_tail(&buf, 1, bps), "bps={bps} val={silent_max}");
+            buf[23] = -silent_max;
+            assert!(is_silent_tail(&buf, 1, bps), "bps={bps} val=-{silent_max}");
+            buf[23] = audible_min;
+            assert!(!is_silent_tail(&buf, 1, bps), "bps={bps} val={audible_min}");
+            buf[23] = -audible_min;
+            assert!(
+                !is_silent_tail(&buf, 1, bps),
+                "bps={bps} val=-{audible_min}"
+            );
+        }
     }
 }

@@ -4,6 +4,7 @@
 //! whose length is not known in advance.
 
 use crate::Encoding;
+use alloc::vec::Vec;
 
 const MAX_CHANNELS: usize = 8;
 const MAX_SAMPLE_RATE: u32 = 1_536_000;
@@ -153,8 +154,8 @@ pub enum EncodeError {
     OutOfMemory,
 }
 
-impl std::fmt::Display for EncodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ChannelCount(n) => write!(f, "{n} channels; expected 1 to {MAX_CHANNELS}"),
             Self::SampleRate(hz) => {
@@ -184,7 +185,7 @@ impl std::fmt::Display for EncodeError {
     }
 }
 
-impl std::error::Error for EncodeError {}
+impl core::error::Error for EncodeError {}
 
 /// Everything in a WAV file that comes before the sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,6 +720,11 @@ fn finite_f64_bits(sample: f32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::{println, vec};
+
     use super::*;
     use crate::{Container, DecodeError, Decoded, Source, decode, parse_header};
 

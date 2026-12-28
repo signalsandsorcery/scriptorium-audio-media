@@ -13,12 +13,14 @@ categories = ["multimedia::audio"]
 keywords = ["audio", "wav", "rf64", "aiff"]
 
 [features]
+default = ["std"]
+std = ["scriptorium-flac?/std"]
 # The module `flac`, which reads FLAC. Off by default, so that the crate has no dependencies.
 flac = ["dep:scriptorium-flac"]
 
 [dependencies]
 # The workspace's one FLAC decoder: MIT, and without dependencies of its own.
-scriptorium-flac = { path = "../scriptorium-flac", version = "0.3.0", optional = true }
+scriptorium-flac = { path = "../scriptorium-flac", version = "0.3.0", optional = true, default-features = false }
 
 [dev-dependencies]
 # So that the tests, which run without flags, have the module.

@@ -10,6 +10,10 @@ publish.workspace = true
 description = "Reads FLAC with 1 to 8 channels of 4 to 24 bits, from any frame, and writes 16 and 24-bit stereo, with no dependencies and no unsafe code"
 readme = "README.md"
 
+[features]
+default = ["std"]
+std = []
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

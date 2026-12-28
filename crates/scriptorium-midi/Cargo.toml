@@ -10,6 +10,10 @@ publish.workspace = true
 description = "Reads and writes standard MIDI files: notes, tempo, meter, names and controllers, in whole ticks (no dependencies, no unsafe code)"
 readme = "README.md"
 
+[features]
+default = ["std"]
+std = []
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

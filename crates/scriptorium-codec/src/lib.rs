@@ -9,11 +9,62 @@
 //! With the feature `flac`, the module `flac` reads FLAC files.
 //!
 //! [`encode_wav`] makes a whole WAV file in memory, and [`WavStream`] writes one as it grows.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::fmt;
-use std::io::ErrorKind;
+extern crate alloc;
+
+use alloc::{vec, vec::Vec};
+use core::fmt;
+
+/// I/O error classification carried by [`DecodeError::Read`].
+///
+/// When the `std` feature is enabled (the default), this is a type alias for [`std::io::ErrorKind`].
+#[cfg(feature = "std")]
+pub type IoErrorKind = std::io::ErrorKind;
+
+/// Minimal I/O error classification carried by [`DecodeError::Read`] when built without `std`.
+#[cfg(not(feature = "std"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum IoErrorKind {
+    /// An entity was not found.
+    NotFound,
+    /// The operation lacked the necessary privileges to complete.
+    PermissionDenied,
+    /// The operation needs to block to complete, so the requested bytes are not available yet.
+    WouldBlock,
+    /// A parameter was incorrect.
+    InvalidInput,
+    /// Data was not valid for the operation.
+    InvalidData,
+    /// An error returned when an operation could not be completed because an "end of file" was reached prematurely.
+    UnexpectedEof,
+    /// This operation was interrupted.
+    Interrupted,
+    /// An operation could not be completed, because it failed to allocate enough memory.
+    OutOfMemory,
+    /// A custom or uncategorized I/O error.
+    Other,
+}
+
+#[cfg(not(feature = "std"))]
+impl fmt::Display for IoErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "entity not found",
+            Self::PermissionDenied => "permission denied",
+            Self::WouldBlock => "operation would block",
+            Self::InvalidInput => "invalid input parameter",
+            Self::InvalidData => "invalid data",
+            Self::UnexpectedEof => "unexpected end of file",
+            Self::Interrupted => "operation interrupted",
+            Self::OutOfMemory => "out of memory",
+            Self::Other => "other error",
+        })
+    }
+}
 
 #[cfg(feature = "flac")]
 pub mod flac;
@@ -233,7 +284,7 @@ pub enum DecodeError {
     /// The decoded sound would not fit in memory.
     Overflow,
     /// A [`Source`] could not read.
-    Read(ErrorKind),
+    Read(IoErrorKind),
     /// [`DataDecoder::finish`] was called before all the sound had arrived.
     Truncated {
         /// Frames the header promised.
@@ -285,7 +336,7 @@ impl fmt::Display for DecodeError {
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl core::error::Error for DecodeError {}
 
 // ---------------------------------------------------------------------------------------------
 // Sources
@@ -1259,6 +1310,11 @@ pub fn decode(bytes: &[u8], keep: usize) -> Result<Decoded, DecodeError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::{format, println};
+
     use super::*;
 
     const ALL_ENCODINGS: [Encoding; 9] = [

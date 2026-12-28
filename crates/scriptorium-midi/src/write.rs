@@ -1,6 +1,7 @@
 //! A song to bytes.
 
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 use crate::{Event, Format, MAX_STEP, MAX_TICK, Song, Time, Track, What};
 
@@ -50,7 +51,7 @@ impl fmt::Display for WriteError {
     }
 }
 
-impl std::error::Error for WriteError {}
+impl core::error::Error for WriteError {}
 
 /// Write a song as a standard MIDI file. [`read`](crate::read()) gives the same song back, with one exception: a track
 /// whose end is earlier than its last event comes back ending at that event.

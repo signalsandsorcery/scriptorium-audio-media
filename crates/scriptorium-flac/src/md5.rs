@@ -131,6 +131,11 @@ pub(crate) fn of_planar_samples(channels: &[&[i32]], bits: u8) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::{format, string::String};
+
     use super::digest;
 
     #[test]

@@ -37,12 +37,18 @@
 //!
 //! Any other damage gives a [`ReadError`] with the byte it was found at, never a panic and never half a song. No number in the
 //! file reserves memory: an event is stored only when its bytes were there.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/signalsandsorcery/.github/main/profile/crest.svg",
     html_favicon_url = "https://raw.githubusercontent.com/signalsandsorcery/.github/main/profile/favicon.svg"
 )]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::{vec, vec::Vec};
 
 mod notes;
 mod read;

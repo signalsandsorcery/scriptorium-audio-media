@@ -1,6 +1,7 @@
 //! Bytes to a song.
 
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 use crate::{Event, Format, MAX_TICK, Song, Time, Track, What};
 
@@ -101,7 +102,7 @@ impl fmt::Display for ReadError {
     }
 }
 
-impl std::error::Error for ReadError {}
+impl core::error::Error for ReadError {}
 
 /// Read a standard MIDI file of type 0 or 1.
 pub fn read(bytes: &[u8]) -> Result<File, ReadError> {

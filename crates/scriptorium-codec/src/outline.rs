@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 /// Adds samples to the outline of a sound, for drawing its wave: the lowest and the highest sample of every
 /// `frames_per_point` frames, as `[low, high]`.
 ///
@@ -32,7 +34,7 @@ pub fn extend_outline(
     if outline.len() < points {
         outline.resize(points, [0.0; 2]);
     }
-    let pieces = std::iter::once(begun).chain(rest.chunks(per));
+    let pieces = core::iter::once(begun).chain(rest.chunks(per));
     for (point, piece) in outline.iter_mut().skip(first).zip(pieces) {
         *point = piece
             .iter()

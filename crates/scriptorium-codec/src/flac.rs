@@ -2,6 +2,7 @@
 //!
 //! This module needs the feature `flac`. The decoder is [`scriptorium_flac`]. [`FlacReader`] gives a file piece by piece, [`decode_flac`] all of it.
 
+use alloc::{vec, vec::Vec};
 use scriptorium_flac::Reader;
 pub use scriptorium_flac::{FlacError, StreamInfo};
 

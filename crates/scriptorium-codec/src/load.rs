@@ -1,8 +1,9 @@
 //! A whole sound file into memory, a piece at a time.
 
 use crate::{DecodeError, Header, SliceSource, decode_frames, parse_header};
-use std::fmt;
-use std::ops::RangeInclusive;
+use alloc::{vec, vec::Vec};
+use core::fmt;
+use core::ops::RangeInclusive;
 
 /// What a program takes.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +75,7 @@ impl fmt::Display for Refused {
     }
 }
 
-impl std::error::Error for Refused {}
+impl core::error::Error for Refused {}
 
 /// A sound in memory.
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +195,11 @@ impl Loader {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::string::ToString;
+
     use super::*;
     use crate::{SampleFormat, decode, encode_wav};
 
@@ -259,7 +265,7 @@ mod tests {
     #[test]
     fn finish_reads_what_is_left_and_no_frames_is_no_work() {
         let side = noise(4, 5_000);
-        let file = encode_wav(std::slice::from_ref(&side), 48_000, SampleFormat::F32).unwrap();
+        let file = encode_wav(core::slice::from_ref(&side), 48_000, SampleFormat::F32).unwrap();
         let mut loader = Loader::open(file, &LIMITS).unwrap();
         assert!(loader.step(0));
         assert_eq!(loader.done(), 0);

@@ -1,6 +1,7 @@
 //! Notes with a length, from note events and back.
 
-use std::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
 
 use crate::{Event, MAX_TICK, Track, What};
 
@@ -89,7 +90,7 @@ impl Track {
     /// [`Track::notes`] gives them back. Only where notes on the same key and channel overlap can they come back with their
     /// ends exchanged, because the format has no word for which end is whose.
     pub fn add_notes(&mut self, notes: &[Note]) {
-        let old = std::mem::take(&mut self.events);
+        let old = core::mem::take(&mut self.events);
         let mut all: Vec<(u8, Event)> = old.into_iter().map(|event| (1, event)).collect();
         for note in notes {
             let &Note { channel, key, .. } = note;

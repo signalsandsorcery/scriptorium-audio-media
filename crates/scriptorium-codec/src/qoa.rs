@@ -4,6 +4,7 @@
 //! scale-factor table. That gives ~3.2 bits/sample (~5× smaller than 16-bit PCM), $O(1)$ frame-accurate seeking,
 //! and ultra-low CPU decode cost for multi-stem mobile and WebAssembly playback.
 
+use alloc::vec::Vec;
 use core::fmt;
 
 const QOA_MAGIC: [u8; 4] = *b"qoaf";
@@ -61,7 +62,7 @@ impl fmt::Display for QoaError {
     }
 }
 
-impl std::error::Error for QoaError {}
+impl core::error::Error for QoaError {}
 
 /// Decoded QOA stream metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,25 @@ impl Lms {
             self.history[i] = self.history[i + 1];
         }
         self.history[QOA_LMS_LEN - 1] = sample;
+    }
+}
+
+#[inline]
+fn round_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let sign = bits & (1u32 << 31);
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    if exp < -1 {
+        f32::from_bits(sign)
+    } else if exp == -1 {
+        f32::from_bits(sign | 0x3F80_0000)
+    } else if exp >= 23 {
+        x
+    } else {
+        let frac_bits = (23 - exp) as u32;
+        let half = 1u32 << (frac_bits - 1);
+        let frac_mask = (1u32 << frac_bits) - 1;
+        f32::from_bits((bits + half) & !frac_mask)
     }
 }
 
@@ -226,7 +246,7 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
 
                     for i in 0..slice_len {
                         let raw =
-                            (ch_buf[slice_start + i].clamp(-1.0, 1.0) * 32767.0).round() as i32;
+                            round_f32(ch_buf[slice_start + i].clamp(-1.0, 1.0) * 32767.0) as i32;
                         let pred = cur_lms.predict();
                         let residual = raw - pred;
                         let scaled = div_round(residual, sf_idx);
@@ -352,6 +372,11 @@ pub fn decode_qoa(bytes: &[u8]) -> Result<DecodedQoa, QoaError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+    #[cfg(not(feature = "std"))]
+    use std::vec;
+
     use super::*;
 
     #[test]
@@ -502,5 +527,35 @@ mod tests {
                 .iter()
                 .all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0)
         );
+    }
+
+    #[test]
+    fn round_f32_matches_std_across_float_space() {
+        for bits in (0..=u32::MAX).step_by(19_997) {
+            let x = f32::from_bits(bits);
+            let got = round_f32(x);
+            let want = x.round();
+            if x.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "round_f32({x:e})");
+            }
+        }
+        for x in [
+            0.0_f32,
+            -0.0,
+            f32::from_bits(0x3EFF_FFFF),
+            f32::from_bits(0xBEFF_FFFF),
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            32766.5,
+            -32766.5,
+            8_388_607.5,
+            -8_388_607.5,
+        ] {
+            assert_eq!(round_f32(x).to_bits(), x.round().to_bits(), "{x}");
+        }
     }
 }
