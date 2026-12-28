@@ -184,6 +184,7 @@ version = "0.3.0"
 dependencies = [
  "loom",
  "scriptorium-codec",
+ "scriptorium-flac",
  "scriptorium-record",
  "scriptorium-store",
 ]

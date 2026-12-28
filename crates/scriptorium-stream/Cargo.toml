@@ -9,12 +9,15 @@ publish = false
 description = "Plays long audio files from disk or network without waiting on the audio thread"
 
 [features]
-default = ["fs"]
+default = ["fs", "flac"]
 # Reading real files with `std::fs`. Turn it off for the web.
 fs = []
+# Streaming FLAC files via `FlacFrames` and `AnyFrames`.
+flac = ["scriptorium-codec/flac", "dep:scriptorium-flac"]
 
 [dependencies]
 scriptorium-codec = { path = "../scriptorium-codec" }
+scriptorium-flac = { path = "../scriptorium-flac", optional = true }
 
 [dev-dependencies]
 # The README's recording example is compiled with this crate's doctests.

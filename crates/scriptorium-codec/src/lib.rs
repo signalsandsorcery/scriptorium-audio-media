@@ -1308,6 +1308,215 @@ pub fn decode(bytes: &[u8], keep: usize) -> Result<Decoded, DecodeError> {
     })
 }
 
+/// Audio container format identified by [`decode_any_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AudioFormat {
+    /// RIFF WAVE.
+    Wav,
+    /// RF64 or BW64 WAVE.
+    Rf64,
+    /// AIFF.
+    Aiff,
+    /// AIFF-C.
+    Aifc,
+    /// QOA ("Quite OK Audio").
+    Qoa,
+    /// FLAC (`fLaC`).
+    Flac,
+}
+
+/// Whole decoded audio in planar `f32` layout returned by [`decode_any_bytes`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedAudio {
+    /// Detected container format.
+    pub format: AudioFormat,
+    /// Number of channels kept (`1..=MAX_CHANNELS`).
+    pub channels: usize,
+    /// Frames in each channel.
+    pub frames: usize,
+    /// Sample rate in Hz (`MIN_RATE..=MAX_RATE`).
+    pub sample_rate: f64,
+    /// Planar `f32` samples: all of channel 0, then channel 1, and so on.
+    pub samples: Vec<f32>,
+}
+
+impl DecodedAudio {
+    /// One channel's samples (`c` must be below `channels`).
+    pub fn channel(&self, c: usize) -> &[f32] {
+        &self.samples[c * self.frames..(c + 1) * self.frames]
+    }
+}
+
+/// Maps a [`qoa::QoaError`] (with access to the raw bytes for diagnostics) into [`DecodeError`].
+pub fn map_qoa_error(bytes: &[u8], err: qoa::QoaError) -> DecodeError {
+    match err {
+        qoa::QoaError::BadMagic => DecodeError::NotAudio,
+        qoa::QoaError::Truncated => DecodeError::UnexpectedEof {
+            offset: bytes.len() as u64,
+        },
+        qoa::QoaError::InvalidFormat => {
+            if let Some(&ch) = bytes.get(8)
+                && (ch == 0 || u16::from(ch) > MAX_CHANNELS)
+            {
+                return DecodeError::UnsupportedChannels(u16::from(ch));
+            }
+            if bytes.len() >= 12 {
+                let sr = u32::from_be_bytes([0, bytes[9], bytes[10], bytes[11]]);
+                if !(MIN_RATE..=MAX_RATE).contains(&f64::from(sr)) {
+                    return DecodeError::BadSampleRate;
+                }
+            }
+            DecodeError::BadChunk {
+                id: *b"qoaf",
+                why: "invalid QOA format",
+            }
+        }
+        qoa::QoaError::InvalidFrame => DecodeError::BadChunk {
+            id: *b"qoaf",
+            why: "invalid QOA frame",
+        },
+    }
+}
+
+/// Maps a [`flac::FlacError`] into [`DecodeError`].
+#[cfg(feature = "flac")]
+pub fn map_flac_error(bytes_len: usize, err: flac::FlacError) -> DecodeError {
+    use scriptorium_flac::FlacError;
+    match err {
+        FlacError::BadMagic => DecodeError::NotAudio,
+        FlacError::MissingStreamInfo => DecodeError::MissingFormat,
+        FlacError::Truncated => DecodeError::UnexpectedEof {
+            offset: bytes_len as u64,
+        },
+        FlacError::UnsupportedFormat(why)
+        | FlacError::InvalidInput(why)
+        | FlacError::BadSubframe(why) => DecodeError::BadChunk { id: *b"fLaC", why },
+        FlacError::BadSync => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "bad FLAC frame sync",
+        },
+        FlacError::BadHeaderCrc => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "bad FLAC frame header CRC",
+        },
+        FlacError::BadFrameCrc => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "bad FLAC frame CRC",
+        },
+        FlacError::FrameOutOfOrder { .. } => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "FLAC frame out of order",
+        },
+        FlacError::SampleRange => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "FLAC sample out of bit-depth range",
+        },
+        FlacError::LengthMismatch => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "FLAC length mismatch",
+        },
+        FlacError::Md5Mismatch => DecodeError::BadChunk {
+            id: *b"fLaC",
+            why: "FLAC MD5 mismatch",
+        },
+    }
+}
+
+/// Decodes WAV, RF64, BW64, AIFF, AIFF-C, QOA (`qoaf`), or (with the `flac` feature) FLAC (`fLaC`)
+/// bytes in memory into planar `f32` audio, keeping at most `max_channels` channels (at least one).
+pub fn decode_any_bytes(bytes: &[u8], max_channels: u16) -> Result<DecodedAudio, DecodeError> {
+    let keep = usize::from(max_channels).max(1);
+    if bytes.starts_with(b"qoaf") {
+        let qoa_header = qoa::parse_header(bytes).map_err(|e| map_qoa_error(bytes, e))?;
+        checked_channels(u16::from(qoa_header.channels))?;
+        let sample_rate = checked_rate(f64::from(qoa_header.sample_rate))?;
+        let decoded = qoa::decode_qoa(bytes).map_err(|e| map_qoa_error(bytes, e))?;
+        let kept = decoded.channels.len().min(keep);
+        let frames = decoded.frames;
+        let total_samples = frames.checked_mul(kept).ok_or(DecodeError::Overflow)?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(total_samples)
+            .map_err(|_| DecodeError::Overflow)?;
+        for ch in decoded.channels.into_iter().take(kept) {
+            samples.extend_from_slice(&ch);
+        }
+        return Ok(DecodedAudio {
+            format: AudioFormat::Qoa,
+            channels: kept,
+            frames,
+            sample_rate,
+            samples,
+        });
+    }
+    if bytes.starts_with(b"fLaC") {
+        #[cfg(feature = "flac")]
+        {
+            let mut reader =
+                flac::FlacReader::open(bytes, keep).map_err(|e| map_flac_error(bytes.len(), e))?;
+            let info = reader.info().clone();
+            checked_channels(u16::from(info.channels))?;
+            let sample_rate = checked_rate(f64::from(info.sample_rate))?;
+            let kept = reader.channels();
+            let mut channels: Vec<Vec<f32>> = vec![Vec::new(); kept];
+            while let Some(piece) = reader
+                .next_piece()
+                .map_err(|e| map_flac_error(bytes.len(), e))?
+            {
+                for (dst, src) in channels.iter_mut().zip(piece) {
+                    dst.try_reserve(src.len())
+                        .map_err(|_| DecodeError::Overflow)?;
+                    dst.extend_from_slice(&src);
+                }
+            }
+            let frames = channels.first().map_or(0, Vec::len);
+            if info.total_samples > 0 && (frames as u64) != info.total_samples {
+                return Err(DecodeError::UnexpectedEof {
+                    offset: bytes.len() as u64,
+                });
+            }
+            let total_len = frames.checked_mul(kept).ok_or(DecodeError::Overflow)?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(total_len)
+                .map_err(|_| DecodeError::Overflow)?;
+            for ch in channels {
+                samples.extend_from_slice(&ch);
+            }
+            return Ok(DecodedAudio {
+                format: AudioFormat::Flac,
+                channels: kept,
+                frames,
+                sample_rate,
+                samples,
+            });
+        }
+        #[cfg(not(feature = "flac"))]
+        {
+            return Err(DecodeError::UnsupportedEncoding {
+                tag: u32::from_be_bytes(*b"fLaC"),
+                bits: 0,
+            });
+        }
+    }
+
+    let decoded = decode(bytes, keep)?;
+    let format = match decoded.header.format.container {
+        Container::Wav => AudioFormat::Wav,
+        Container::Rf64 => AudioFormat::Rf64,
+        Container::Aiff => AudioFormat::Aiff,
+        Container::Aifc => AudioFormat::Aifc,
+    };
+    Ok(DecodedAudio {
+        format,
+        channels: decoded.channels,
+        frames: decoded.frames,
+        sample_rate: decoded.header.format.sample_rate,
+        samples: decoded.samples,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(feature = "std"))]

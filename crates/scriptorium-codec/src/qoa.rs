@@ -10,9 +10,15 @@ use core::fmt;
 const QOA_MAGIC: [u8; 4] = *b"qoaf";
 const QOA_SLICE_LEN: usize = 20;
 const QOA_SLICES_PER_FRAME: usize = 256;
-const QOA_FRAME_LEN: usize = QOA_SLICE_LEN * QOA_SLICES_PER_FRAME; // 5120 samples per channel
+/// Maximum samples per channel in one QOA frame (`256 * 20 = 5120`).
+pub const QOA_FRAME_LEN: usize = QOA_SLICE_LEN * QOA_SLICES_PER_FRAME; // 5120 samples per channel
 const QOA_MAX_CHANNELS: usize = 8;
 const QOA_LMS_LEN: usize = 4;
+
+/// Maximum encoded byte length of one QOA frame for `channels` channels.
+pub const fn max_frame_bytes(channels: u8) -> usize {
+    8 + (channels as usize) * (16 + QOA_SLICES_PER_FRAME * 8)
+}
 
 const QUANT_TAB: [i32; 17] = [7, 7, 7, 5, 5, 3, 3, 1, 0, 0, 2, 2, 4, 4, 6, 6, 6];
 const RECIPROCAL_TAB: [i32; 16] = [
@@ -286,6 +292,100 @@ pub fn encode_qoa(channels: &[&[f32]], sample_rate: u32) -> Result<Vec<u8>, QoaE
     }
 
     Ok(out)
+}
+
+/// Decodes a single self-contained QOA frame starting at `bytes[0..]` into `out_channels`,
+/// keeping up to `out_channels.len().min(usize::from(header.channels))` planar channels.
+///
+/// Each kept channel vector in `out_channels` is cleared and filled with `frame_samples`
+/// samples in `[-1.0, 1.0]`. Returns `(frame_samples, frame_byte_size)`.
+pub fn decode_frame(
+    bytes: &[u8],
+    header: &QoaHeader,
+    out_channels: &mut [Vec<f32>],
+) -> Result<(usize, usize), QoaError> {
+    let num_ch = usize::from(header.channels);
+    if num_ch == 0 || num_ch > QOA_MAX_CHANNELS || header.sample_rate == 0 {
+        return Err(QoaError::InvalidFormat);
+    }
+    if bytes.len() < 8 {
+        return Err(QoaError::Truncated);
+    }
+    let ch = bytes[0];
+    let sr = u32::from_be_bytes([0, bytes[1], bytes[2], bytes[3]]);
+    let frame_samples = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let frame_size = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+
+    if ch != header.channels
+        || sr != header.sample_rate
+        || frame_samples == 0
+        || frame_samples > QOA_FRAME_LEN
+    {
+        return Err(QoaError::InvalidFrame);
+    }
+    let slices = frame_samples.div_ceil(QOA_SLICE_LEN);
+    let expected_size = 8 + num_ch * (16 + slices * 8);
+    if frame_size != expected_size {
+        if frame_size < 8 + num_ch * 16 {
+            return Err(QoaError::Truncated);
+        }
+        return Err(QoaError::InvalidFrame);
+    }
+    if frame_size > bytes.len() {
+        return Err(QoaError::Truncated);
+    }
+
+    let kept = out_channels.len().min(num_ch);
+    for out_ch in &mut out_channels[..kept] {
+        out_ch.clear();
+    }
+
+    let mut lms = [Lms::default(); QOA_MAX_CHANNELS];
+    let mut p = 8usize;
+    for l in &mut lms[..num_ch] {
+        for h in &mut l.history {
+            *h = i32::from(i16::from_be_bytes([bytes[p], bytes[p + 1]]));
+            p += 2;
+        }
+        for w in &mut l.weights {
+            *w = i32::from(i16::from_be_bytes([bytes[p], bytes[p + 1]]));
+            p += 2;
+        }
+    }
+
+    for slice_idx in 0..slices {
+        let slice_len = (frame_samples - slice_idx * QOA_SLICE_LEN).min(QOA_SLICE_LEN);
+        for c in 0..num_ch {
+            let mut slice = u64::from_be_bytes([
+                bytes[p],
+                bytes[p + 1],
+                bytes[p + 2],
+                bytes[p + 3],
+                bytes[p + 4],
+                bytes[p + 5],
+                bytes[p + 6],
+                bytes[p + 7],
+            ]);
+            p += 8;
+
+            if c < kept {
+                let sf_idx = ((slice >> 60) & 0x0F) as usize;
+                slice <<= 4;
+                let dst = &mut out_channels[c];
+                for _ in 0..slice_len {
+                    let quantized = ((slice >> 61) & 0x07) as usize;
+                    slice <<= 3;
+                    let pred = lms[c].predict();
+                    let dequantized = DEQUANT_TAB[sf_idx][quantized];
+                    let sample = clamp_i16(pred + dequantized);
+                    lms[c].update(sample, dequantized);
+                    dst.push(sample as f32 / 32768.0);
+                }
+            }
+        }
+    }
+
+    Ok((frame_samples, frame_size))
 }
 
 /// Decodes a complete QOA file in memory into planar `f32` channels.

@@ -1,4 +1,8 @@
-use scriptorium_flac::{FlacError, decode_stereo, encode_stereo, parse_stream_info};
+use scriptorium_flac::{
+    FlacError, Reader, SEEKPOINT_PLACEHOLDER, SeekPoint, decode_frame_at, decode_stereo,
+    encode_pcm_with_seektable, encode_stereo, parse_seek_table, parse_seek_table_block,
+    parse_stream_info,
+};
 
 fn seed_stream() -> Vec<u8> {
     let sr = 48_000u32;
@@ -78,4 +82,96 @@ fn seektable_monotonicity_check() {
         validate_seektable(&[0, 4096, 20000], 16384),
         Err("out-of-range seek offset")
     );
+}
+
+#[test]
+fn seektable_encode_parse_placeholders_and_random_access_decode() {
+    let total = 2_500usize;
+    let ch0: Vec<i32> = (0..total)
+        .map(|i| ((i as i32 * 97) % 60_000) - 30_000)
+        .collect();
+    let ch1: Vec<i32> = (0..total)
+        .map(|i| -(((i as i32 * 53) % 50_000) - 25_000))
+        .collect();
+    let ch2: Vec<i32> = (0..total).map(|i| (i as i32 * 19) % 10_000).collect();
+
+    // Block size 256 -> 10 frames (9 x 256 + 1 x 196), seek interval 512 -> every 2nd frame.
+    let flac = encode_pcm_with_seektable(&[&ch0, &ch1, &ch2], 48_000, 24, 256, 512).unwrap();
+    let (info, points, audio_offset) = parse_seek_table(&flac).unwrap();
+    assert_eq!(info.channels, 3);
+    assert_eq!(info.bits_per_sample, 24);
+    assert_eq!(info.total_samples, total as u64);
+    assert_eq!(
+        points.iter().map(|p| p.sample_number).collect::<Vec<_>>(),
+        vec![0, 512, 1024, 1536, 2048]
+    );
+    assert_eq!(audio_offset, 42 + 4 + points.len() * 18);
+
+    // Random-access `decode_frame_at` directly at each seek point without decoding frame 0!
+    for sp in &points {
+        let abs = audio_offset + sp.byte_offset as usize;
+        let frame = decode_frame_at(&flac, &info, abs).unwrap();
+        let s0 = sp.sample_number as usize;
+        let s1 = s0 + usize::from(sp.frame_samples);
+        assert_eq!(frame.frame_samples, u32::from(sp.frame_samples));
+        assert_eq!(&frame.channels[0][..], &ch0[s0..s1]);
+        assert_eq!(&frame.channels[1][..], &ch1[s0..s1]);
+        assert_eq!(&frame.channels[2][..], &ch2[s0..s1]);
+    }
+
+    // `Reader::seek_to_anchor` lands on sample 1536 for target 1700 and reads cleanly to EOF.
+    let mut reader = Reader::new(&flac).unwrap();
+    assert_eq!(reader.seek_table(), &points[..]);
+    let landed = reader.seek_to_anchor(1700).unwrap();
+    assert_eq!(landed, 1536);
+    let mut tail0 = Vec::new();
+    while let Some(block) = reader.next_frame().unwrap() {
+        tail0.extend_from_slice(&block[0]);
+    }
+    assert_eq!(&tail0[..], &ch0[1536..]);
+
+    // Placeholder points (0xFFFF_FFFF_FFFF_FFFF) are ignored per RFC 9639 §8.5.
+    let mut raw_block = Vec::new();
+    for (sample, byte_off, samples) in [
+        (0u64, 0u64, 256u16),
+        (256, 400, 256),
+        (SEEKPOINT_PLACEHOLDER, 0, 0),
+        (SEEKPOINT_PLACEHOLDER, 999, 0),
+    ] {
+        raw_block.extend_from_slice(&sample.to_be_bytes());
+        raw_block.extend_from_slice(&byte_off.to_be_bytes());
+        raw_block.extend_from_slice(&samples.to_be_bytes());
+    }
+    let parsed_pts = parse_seek_table_block(&raw_block).unwrap();
+    assert_eq!(
+        parsed_pts,
+        vec![
+            SeekPoint {
+                sample_number: 0,
+                byte_offset: 0,
+                frame_samples: 256,
+            },
+            SeekPoint {
+                sample_number: 256,
+                byte_offset: 400,
+                frame_samples: 256,
+            },
+        ]
+    );
+
+    // Non-multiple of 18, duplicate sample_number, and decreasing byte_offset are rejected.
+    assert!(matches!(
+        parse_seek_table_block(&[0u8; 17]),
+        Err(FlacError::InvalidInput(_))
+    ));
+    let mut bad_order = Vec::new();
+    for (s, b) in [(512u64, 100u64), (256, 200)] {
+        bad_order.extend_from_slice(&s.to_be_bytes());
+        bad_order.extend_from_slice(&b.to_be_bytes());
+        bad_order.extend_from_slice(&256u16.to_be_bytes());
+    }
+    assert!(matches!(
+        parse_seek_table_block(&bad_order),
+        Err(FlacError::InvalidInput(_))
+    ));
 }

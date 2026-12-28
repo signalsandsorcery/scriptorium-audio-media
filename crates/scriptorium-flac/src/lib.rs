@@ -30,6 +30,38 @@ pub struct StreamInfo {
     pub md5: [u8; 16],
 }
 
+/// Placeholder `sample_number` in an RFC 9639 `SEEKTABLE` entry (`0xFFFF_FFFF_FFFF_FFFF`).
+pub const SEEKPOINT_PLACEHOLDER: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// One entry from a FLAC `SEEKTABLE` metadata block (RFC 9639 §8.5).
+///
+/// `byte_offset` is relative to the first byte of the first audio frame header
+/// (`audio_offset`), not byte 0 of the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeekPoint {
+    /// Sample number of the first sample in the target frame.
+    pub sample_number: u64,
+    /// Byte offset from the first audio frame header to the target frame header.
+    pub byte_offset: u64,
+    /// Number of samples per channel in the target frame.
+    pub frame_samples: u16,
+}
+
+/// One decoded FLAC audio frame (1 to 8 channels, 4 to 32 bits).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFrame {
+    /// Frame sequence number (when `!by_sample`) or starting sample offset (when `by_sample`).
+    pub number: u64,
+    /// `true` when the frame header encodes a sample offset, `false` when it encodes a 0-based frame index.
+    pub by_sample: bool,
+    /// Number of samples per channel in this frame.
+    pub frame_samples: u32,
+    /// Number of compressed bytes consumed by this frame (header + subframes + CRC-16).
+    pub byte_len: usize,
+    /// Planar signed PCM samples (`channels[ch][sample]`), checked against `info.bits_per_sample`.
+    pub channels: Vec<Vec<i32>>,
+}
+
 /// Byte/sample coordinates for one indexed FLAC frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameIndexEntry {
@@ -1250,6 +1282,36 @@ pub fn encode_pcm(
     bits_per_sample: u8,
     block_size: usize,
 ) -> Result<Vec<u8>, FlacError> {
+    encode_pcm_inner(channels, sample_rate, bits_per_sample, block_size, None)
+}
+
+/// Encode planar 1..=8 channel signed PCM samples (`bits_per_sample` in `[8, 12, 16, 20, 24, 32]`)
+/// into an RFC 9639 FLAC stream with both `STREAMINFO` (including MD5) and a `SEEKTABLE` metadata
+/// block (block type `3`) spaced at most `seek_interval_samples` apart (`0` or `<= block_size`
+/// writes one seek point per frame).
+pub fn encode_pcm_with_seektable(
+    channels: &[&[i32]],
+    sample_rate: u32,
+    bits_per_sample: u8,
+    block_size: usize,
+    seek_interval_samples: usize,
+) -> Result<Vec<u8>, FlacError> {
+    encode_pcm_inner(
+        channels,
+        sample_rate,
+        bits_per_sample,
+        block_size,
+        Some(seek_interval_samples.max(1) as u64),
+    )
+}
+
+fn encode_pcm_inner(
+    channels: &[&[i32]],
+    sample_rate: u32,
+    bits_per_sample: u8,
+    block_size: usize,
+    seek_interval: Option<u64>,
+) -> Result<Vec<u8>, FlacError> {
     if !(1..=8).contains(&channels.len()) {
         return Err(FlacError::InvalidInput("channels must be in 1..=8"));
     }
@@ -1288,6 +1350,8 @@ pub fn encode_pcm(
 
     let num_channels = channels.len();
     let mut frames_bytes: Vec<u8> = Vec::new();
+    let mut seek_points: Vec<SeekPoint> = Vec::new();
+    let mut next_seek_sample: u64 = 0;
     let mut min_frame: u32 = u32::MAX;
     let mut max_frame: u32 = 0;
 
@@ -1302,6 +1366,18 @@ pub fn encode_pcm(
 
     while sample_pos < total {
         let count = (total - sample_pos).min(block_size);
+        let frame_byte_offset = frames_bytes.len() as u64;
+        if let Some(interval) = seek_interval
+            && (sample_pos as u64) >= next_seek_sample
+        {
+            seek_points.push(SeekPoint {
+                sample_number: sample_pos as u64,
+                byte_offset: frame_byte_offset,
+                frame_samples: count as u16,
+            });
+            next_seek_sample = (sample_pos as u64).saturating_add(interval);
+        }
+
         let mut payload = BitWriter::new();
         let ch_byte = if num_channels == 2 {
             left.clear();
@@ -1413,9 +1489,23 @@ pub fn encode_pcm(
     let min_bs = block_size as u16;
     let max_bs = block_size as u16;
 
-    let mut out = Vec::with_capacity(42 + frames_bytes.len());
+    let seek_block_bytes = if seek_interval.is_some() {
+        let body_len = seek_points
+            .len()
+            .checked_mul(18)
+            .filter(|&n| n <= 0xFF_FFFF)
+            .ok_or(FlacError::InvalidInput(
+                "SEEKTABLE exceeds 24-bit block length",
+            ))?;
+        4 + body_len
+    } else {
+        0
+    };
+
+    let mut out = Vec::with_capacity(42 + seek_block_bytes + frames_bytes.len());
     out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+    let si_header = if seek_interval.is_some() { 0x00 } else { 0x80 };
+    out.extend_from_slice(&[si_header, 0x00, 0x00, 34]);
     out.extend_from_slice(&min_bs.to_be_bytes());
     out.extend_from_slice(&max_bs.to_be_bytes());
     out.extend_from_slice(&min_frame.to_be_bytes()[1..4]);
@@ -1426,8 +1516,162 @@ pub fn encode_pcm(
         | (total_samples & ((1u64 << 36) - 1));
     out.extend_from_slice(&packed.to_be_bytes());
     out.extend_from_slice(&md5::of_planar_samples(channels, bits_per_sample));
+    if seek_interval.is_some() {
+        let body_len = (seek_points.len() * 18) as u32;
+        let len_be = body_len.to_be_bytes();
+        out.extend_from_slice(&[0x83, len_be[1], len_be[2], len_be[3]]);
+        for sp in &seek_points {
+            out.extend_from_slice(&sp.sample_number.to_be_bytes());
+            out.extend_from_slice(&sp.byte_offset.to_be_bytes());
+            out.extend_from_slice(&sp.frame_samples.to_be_bytes());
+        }
+    }
     out.extend_from_slice(&frames_bytes);
     Ok(out)
+}
+
+/// Parse the payload of a FLAC `SEEKTABLE` metadata block (type `3`, RFC 9639 §8.5).
+///
+/// Placeholder points (`sample_number == 0xFFFF_FFFF_FFFF_FFFF`) are ignored.
+/// Non-placeholder points must have strictly ascending `sample_number` and non-decreasing `byte_offset`.
+pub fn parse_seek_table_block(block: &[u8]) -> Result<Vec<SeekPoint>, FlacError> {
+    if !block.len().is_multiple_of(18) {
+        return Err(FlacError::InvalidInput(
+            "SEEKTABLE length must be a multiple of 18",
+        ));
+    }
+    let entries = block.as_chunks::<18>().0;
+    let mut points = Vec::new();
+    let mut prev_sample: Option<u64> = None;
+    let mut prev_byte: Option<u64> = None;
+    for entry in entries {
+        let sample_number = u64::from_be_bytes([
+            entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+        ]);
+        if sample_number == SEEKPOINT_PLACEHOLDER {
+            continue;
+        }
+        let byte_offset = u64::from_be_bytes([
+            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15],
+        ]);
+        let frame_samples = u16::from_be_bytes([entry[16], entry[17]]);
+        if let Some(prev) = prev_sample
+            && sample_number <= prev
+        {
+            return Err(FlacError::InvalidInput(
+                "non-monotonic SEEKTABLE sample_number",
+            ));
+        }
+        if let Some(prev_b) = prev_byte
+            && byte_offset < prev_b
+        {
+            return Err(FlacError::InvalidInput("decreasing SEEKTABLE byte_offset"));
+        }
+        prev_sample = Some(sample_number);
+        prev_byte = Some(byte_offset);
+        points.push(SeekPoint {
+            sample_number,
+            byte_offset,
+            frame_samples,
+        });
+    }
+    Ok(points)
+}
+
+/// Parse FLAC metadata blocks (`STREAMINFO` and optional `SEEKTABLE`, block type `3`) and return
+/// `(stream_info, seek_points, audio_data_offset)`.
+///
+/// Placeholder seek points (`0xFFFF_FFFF_FFFF_FFFF`) are ignored.
+pub fn parse_seek_table(bytes: &[u8]) -> Result<(StreamInfo, Vec<SeekPoint>, usize), FlacError> {
+    if bytes.len() < 4 || &bytes[0..4] != b"fLaC" {
+        return Err(FlacError::BadMagic);
+    }
+    let mut pos = 4usize;
+    let mut info: Option<StreamInfo> = None;
+    let mut seek_table: Option<Vec<SeekPoint>> = None;
+    let mut blocks = 0usize;
+    const MAX_METADATA_BLOCKS: usize = 64;
+    loop {
+        blocks += 1;
+        if blocks > MAX_METADATA_BLOCKS {
+            return Err(FlacError::UnsupportedFormat("too many metadata blocks"));
+        }
+        if pos + 4 > bytes.len() {
+            return Err(FlacError::Truncated);
+        }
+        let header = bytes[pos];
+        let is_last = (header & 0x80) != 0;
+        let block_type = header & 0x7F;
+        if block_type == 127 {
+            return Err(FlacError::InvalidInput("invalid metadata block type 127"));
+        }
+        if blocks == 1 && block_type != 0 {
+            return Err(FlacError::MissingStreamInfo);
+        }
+        if block_type == 0 && info.is_some() {
+            return Err(FlacError::InvalidInput(
+                "duplicate STREAMINFO metadata block",
+            ));
+        }
+        let len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        pos += 4;
+        if pos + len > bytes.len() {
+            return Err(FlacError::Truncated);
+        }
+        if block_type == 0 {
+            if len != 34 {
+                return Err(FlacError::UnsupportedFormat("STREAMINFO must be 34 bytes"));
+            }
+            let b = &bytes[pos..pos + 34];
+            let min_block_size = u16::from_be_bytes([b[0], b[1]]);
+            let max_block_size = u16::from_be_bytes([b[2], b[3]]);
+            let min_frame_size = ((b[4] as u32) << 16) | ((b[5] as u32) << 8) | (b[6] as u32);
+            let max_frame_size = ((b[7] as u32) << 16) | ((b[8] as u32) << 8) | (b[9] as u32);
+            let packed =
+                u64::from_be_bytes([b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17]]);
+            let sample_rate = (packed >> 44) as u32;
+            let channels = (((packed >> 41) & 0x7) as u8) + 1;
+            let bits_per_sample = (((packed >> 36) & 0x1F) as u8) + 1;
+            let total_samples = packed & ((1u64 << 36) - 1);
+            let mut md5 = [0u8; 16];
+            md5.copy_from_slice(&b[18..34]);
+            info = Some(StreamInfo {
+                min_block_size,
+                max_block_size,
+                min_frame_size,
+                max_frame_size,
+                sample_rate,
+                channels,
+                bits_per_sample,
+                total_samples,
+                md5,
+            });
+        } else if block_type == 3 {
+            if seek_table.is_some() {
+                return Err(FlacError::InvalidInput(
+                    "duplicate SEEKTABLE metadata block",
+                ));
+            }
+            seek_table = Some(parse_seek_table_block(&bytes[pos..pos + len])?);
+        }
+        pos += len;
+        if is_last {
+            break;
+        }
+    }
+    let si = info.ok_or(FlacError::MissingStreamInfo)?;
+    if si.sample_rate == 0 {
+        return Err(FlacError::InvalidInput("sample rate must be > 0"));
+    }
+    let points = seek_table.unwrap_or_default();
+    if si.total_samples > 0 && points.iter().any(|p| p.sample_number >= si.total_samples) {
+        return Err(FlacError::InvalidInput(
+            "SEEKTABLE sample_number exceeds total_samples",
+        ));
+    }
+    Ok((si, points, pos))
 }
 
 /// Parse STREAMINFO and return `(info, audio_data_offset)`. Stereo of 16 or 24 bits only: [`Reader`] takes the rest.
@@ -1706,8 +1950,39 @@ impl Frame {
     }
 }
 
+/// Decode a single FLAC audio frame (1 to 8 channels, 4 to 32 bits) starting at `bytes[byte_offset..]`.
+///
+/// Pass `&window[..]` with `byte_offset = 0` when decoding from a streaming byte window,
+/// or `(full_file_bytes, frame_offset)` when decoding in memory.
+/// Verifies header CRC-8, footer CRC-16, bit-depth consistency, and sample range.
+pub fn decode_frame_at(
+    bytes: &[u8],
+    info: &StreamInfo,
+    byte_offset: usize,
+) -> Result<DecodedFrame, FlacError> {
+    if !(4..=32).contains(&info.bits_per_sample) {
+        return Err(FlacError::UnsupportedFormat(
+            "sample depth must be 4 to 32 bits",
+        ));
+    }
+    let frame = read_frame(bytes, info, byte_offset)?;
+    if frame.bits_per_sample != info.bits_per_sample {
+        return Err(FlacError::UnsupportedFormat("the depth changes"));
+    }
+    if frame.out_of_range {
+        return Err(FlacError::SampleRange);
+    }
+    Ok(DecodedFrame {
+        number: frame.number,
+        by_sample: frame.by_sample,
+        frame_samples: frame.len,
+        byte_len: frame.byte_len,
+        channels: frame.channels,
+    })
+}
+
 /// A stereo frame as `(number, samples, bytes, interleaved)`.
-fn decode_frame_at(
+fn decode_stereo_frame_at(
     bytes: &[u8],
     info: &StreamInfo,
     start: usize,
@@ -1864,7 +2139,7 @@ pub fn index_flac(bytes: &[u8]) -> Result<(StreamInfo, Vec<FrameIndexEntry>), Fl
     let mut sample_offset = 0u64;
 
     while pos < bytes.len() {
-        let (frame_number, frame_samples, byte_len, _) = decode_frame_at(bytes, &info, pos)?;
+        let (frame_number, frame_samples, byte_len, _) = decode_stereo_frame_at(bytes, &info, pos)?;
         if frame_number != expected_frame {
             return Err(FlacError::FrameOutOfOrder {
                 expected: expected_frame,
@@ -1891,7 +2166,7 @@ pub fn decode_frame(
     info: &StreamInfo,
     entry: &FrameIndexEntry,
 ) -> Result<Vec<i32>, FlacError> {
-    let (_, _, _, pcm) = decode_frame_at(bytes, info, entry.byte_offset)?;
+    let (_, _, _, pcm) = decode_stereo_frame_at(bytes, info, entry.byte_offset)?;
     Ok(pcm)
 }
 
@@ -1905,7 +2180,8 @@ pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> 
     let mut actual_samples = 0usize;
 
     while pos < bytes.len() {
-        let (frame_number, frame_samples, byte_len, pcm) = decode_frame_at(bytes, &info, pos)?;
+        let (frame_number, frame_samples, byte_len, pcm) =
+            decode_stereo_frame_at(bytes, &info, pos)?;
         if frame_number != expected_frame {
             return Err(FlacError::FrameOutOfOrder {
                 expected: expected_frame,
@@ -1945,13 +2221,15 @@ pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> 
 pub struct Reader<B> {
     bytes: B,
     info: StreamInfo,
+    audio_offset: usize,
+    seek_table: Vec<SeekPoint>,
     at: usize,
-    frames: u64,
+    frames: Option<u64>,
     samples: u64,
 }
 
 impl<B: AsRef<[u8]>> Reader<B> {
-    /// Reads the header.
+    /// Reads the header (and optional `SEEKTABLE`, if valid).
     pub fn new(bytes: B) -> Result<Self, FlacError> {
         let (info, at) = any_stream_info(bytes.as_ref())?;
         if !(4..=32).contains(&info.bits_per_sample) {
@@ -1959,11 +2237,16 @@ impl<B: AsRef<[u8]>> Reader<B> {
                 "sample depth must be 4 to 32 bits",
             ));
         }
+        let seek_table = parse_seek_table(&bytes.as_ref()[..at])
+            .map(|(_, pts, _)| pts)
+            .unwrap_or_default();
         Ok(Self {
             bytes,
             info,
+            audio_offset: at,
+            seek_table,
             at,
-            frames: 0,
+            frames: Some(0),
             samples: 0,
         })
     }
@@ -1973,9 +2256,53 @@ impl<B: AsRef<[u8]>> Reader<B> {
         &self.info
     }
 
+    /// Byte offset where the first audio frame begins.
+    pub fn audio_offset(&self) -> usize {
+        self.audio_offset
+    }
+
+    /// Parsed `SEEKTABLE` points, if the stream carried a valid `SEEKTABLE` metadata block.
+    pub fn seek_table(&self) -> &[SeekPoint] {
+        &self.seek_table
+    }
+
     /// Samples of each channel read so far.
     pub fn position(&self) -> u64 {
         self.samples
+    }
+
+    /// Repositions the reader to the nearest `SEEKTABLE` anchor at or before `target_sample`
+    /// (or frame 0 if no `SEEKTABLE` point precedes `target_sample`) and returns the landed
+    /// sample offset (`<= target_sample`).
+    pub fn seek_to_anchor(&mut self, target_sample: u64) -> Result<u64, FlacError> {
+        if self.info.total_samples > 0 && target_sample > self.info.total_samples {
+            return Err(FlacError::InvalidInput("seek past total_samples"));
+        }
+        let idx = self
+            .seek_table
+            .partition_point(|sp| sp.sample_number <= target_sample);
+        if idx == 0 {
+            self.at = self.audio_offset;
+            self.samples = 0;
+            self.frames = Some(0);
+            return Ok(0);
+        }
+        let sp = self.seek_table[idx - 1];
+        let abs_byte = (self.audio_offset as u64)
+            .checked_add(sp.byte_offset)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o <= self.bytes.as_ref().len())
+            .ok_or(FlacError::Truncated)?;
+        self.at = abs_byte;
+        self.samples = sp.sample_number;
+        self.frames = if self.info.min_block_size > 0
+            && self.info.min_block_size == self.info.max_block_size
+        {
+            Some(sp.sample_number / u64::from(self.info.min_block_size))
+        } else {
+            None
+        };
+        Ok(sp.sample_number)
     }
 
     /// The next frame's samples, a list for each channel. `None` at the end: after as many samples as the header names,
@@ -1992,12 +2319,16 @@ impl<B: AsRef<[u8]>> Reader<B> {
         if frame.bits_per_sample != self.info.bits_per_sample {
             return Err(FlacError::UnsupportedFormat("the depth changes"));
         }
-        let expected = if frame.by_sample {
-            self.samples
-        } else {
-            self.frames
-        };
-        if frame.number != expected {
+        if frame.by_sample {
+            if frame.number != self.samples {
+                return Err(FlacError::FrameOutOfOrder {
+                    expected: self.samples,
+                    got: frame.number,
+                });
+            }
+        } else if let Some(expected) = self.frames
+            && frame.number != expected
+        {
             return Err(FlacError::FrameOutOfOrder {
                 expected,
                 got: frame.number,
@@ -2008,7 +2339,10 @@ impl<B: AsRef<[u8]>> Reader<B> {
             return Err(FlacError::SampleRange);
         }
         self.at += frame.byte_len;
-        self.frames += 1;
+        self.frames = Some(match self.frames {
+            Some(f) => f + 1,
+            None => frame.number + 1,
+        });
         self.samples += u64::from(frame.len);
         if total > 0 && self.samples > total {
             let more = (self.samples - total) as usize;

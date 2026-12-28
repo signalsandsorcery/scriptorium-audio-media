@@ -31,15 +31,19 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+mod any;
 mod envelope;
 mod fade;
 mod feeder;
 mod file;
+#[cfg(feature = "flac")]
+mod flac;
 #[cfg(feature = "fs")]
 mod fs;
 mod graves;
 mod pieces;
 mod place;
+mod qoa;
 mod reader;
 mod ring;
 mod schedule;
@@ -54,12 +58,16 @@ mod loom_tests;
 #[cfg(all(test, not(loom)))]
 mod model_tests;
 
+pub use any::AnyFrames;
 pub use feeder::Feeder;
 pub use file::{DEFAULT_READ_BYTES, FileFrames};
+#[cfg(feature = "flac")]
+pub use flac::FlacFrames;
 #[cfg(feature = "fs")]
 pub use fs::FsSource;
 pub use pieces::{OutOfOrder, Pieces};
 pub use place::{Loop, LoopError, OutOfRange, Place};
+pub use qoa::QoaFrames;
 pub use reader::{Block, Counters, Reader, Seek, State};
 pub use ring::{RingMemory, SampleCell};
 pub use schedule::{Again, Need, Next, next_up};

@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-scriptorium-codec = { path = "../scriptorium-codec" }
+scriptorium-codec = { path = "../scriptorium-codec", features = ["flac"] }
 
 # Only for the models in src/loom_tests.rs.
 [target.'cfg(loom)'.dev-dependencies]

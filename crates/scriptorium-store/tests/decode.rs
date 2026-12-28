@@ -114,3 +114,195 @@ fn bad_files_and_failed_reads_are_reported() {
     let stats = store.stats();
     assert_eq!((stats.bytes_used, stats.sounds), (0, 0));
 }
+
+#[test]
+fn store_loads_qoa_and_flac_with_channel_clamping_and_byte_limits() {
+    use scriptorium_codec::qoa::{decode_qoa, encode_qoa};
+
+    let frames = 6_000usize; // > 1 QOA frame (5120) and multiple FLAC blocks
+    let left: Vec<f32> = (0..frames)
+        .map(|i| 0.5 * ((i as f32 * 0.04).sin()))
+        .collect();
+    let right: Vec<f32> = (0..frames)
+        .map(|i| -0.35 * ((i as f32 * 0.06).cos()))
+        .collect();
+    let third: Vec<f32> = (0..frames)
+        .map(|i| 0.2 * ((i as f32 * 0.02).sin()))
+        .collect();
+
+    let qoa_bytes = encode_qoa(&[&left[..], &right[..], &third[..]], 48_000).unwrap();
+    let qoa_expected = decode_qoa(&qoa_bytes).unwrap();
+
+    let flac_i0: Vec<i32> = (0..frames)
+        .map(|i| ((i as i32 * 31) % 30_000) - 15_000)
+        .collect();
+    let flac_i1: Vec<i32> = (0..frames)
+        .map(|i| -(((i as i32 * 17) % 24_000) - 12_000))
+        .collect();
+    let flac_bytes = scriptorium_codec::flac::decode_flac(
+        &{
+            // Encode via wav -> decode or build FLAC header + frames directly via codec round-trip
+            // Use a 24-bit stereo WAV compared against FLAC via codec's re-exported types:
+            let mut f = Vec::new();
+            // Build a multi-block 16-bit stereo FLAC stream using VERBATIM frames (no extra dev-dep needed!)
+            f.extend_from_slice(b"fLaC\x80\0\0\x22");
+            f.extend_from_slice(&256u16.to_be_bytes());
+            f.extend_from_slice(&256u16.to_be_bytes());
+            f.extend_from_slice(&[0; 6]);
+            let packed = (48_000u64 << 44) | (1u64 << 41) | (15u64 << 36) | (frames as u64);
+            f.extend_from_slice(&packed.to_be_bytes());
+            f.extend_from_slice(&[0; 16]);
+            let mut pos = 0usize;
+            let mut fn_idx = 0u8;
+            while pos < frames {
+                let n = (frames - pos).min(256);
+                let start = f.len();
+                f.extend_from_slice(&[0xFF, 0xF8, 0x7A, 0x18, fn_idx]);
+                f.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+                let crc8 = f[start..].iter().fold(0u8, |mut c, &b| {
+                    c ^= b;
+                    for _ in 0..8 {
+                        c = if c & 0x80 != 0 {
+                            (c << 1) ^ 0x07
+                        } else {
+                            c << 1
+                        };
+                    }
+                    c
+                });
+                f.push(crc8);
+                for ch_src in [&flac_i0[pos..pos + n], &flac_i1[pos..pos + n]] {
+                    f.push(0x02); // VERBATIM, wasted=0
+                    for &s in ch_src {
+                        f.extend_from_slice(&(s as i16).to_be_bytes());
+                    }
+                }
+                let crc16 = f[start..].iter().fold(0u16, |mut c, &b| {
+                    c ^= u16::from(b) << 8;
+                    for _ in 0..8 {
+                        c = if c & 0x8000 != 0 {
+                            (c << 1) ^ 0x8005
+                        } else {
+                            c << 1
+                        };
+                    }
+                    c
+                });
+                f.extend_from_slice(&crc16.to_be_bytes());
+                pos += n;
+                fn_idx += 1;
+            }
+            f
+        },
+        2,
+        frames as u64,
+    )
+    .unwrap();
+    // Re-create the exact FLAC bytes for Store tests:
+    let make_flac = || {
+        let mut f = Vec::new();
+        f.extend_from_slice(b"fLaC\x80\0\0\x22");
+        f.extend_from_slice(&256u16.to_be_bytes());
+        f.extend_from_slice(&256u16.to_be_bytes());
+        f.extend_from_slice(&[0; 6]);
+        let packed = (48_000u64 << 44) | (1u64 << 41) | (15u64 << 36) | (frames as u64);
+        f.extend_from_slice(&packed.to_be_bytes());
+        f.extend_from_slice(&[0; 16]);
+        let mut pos = 0usize;
+        let mut fn_idx = 0u8;
+        while pos < frames {
+            let n = (frames - pos).min(256);
+            let start = f.len();
+            f.extend_from_slice(&[0xFF, 0xF8, 0x7A, 0x18, fn_idx]);
+            f.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+            let crc8 = f[start..].iter().fold(0u8, |mut c, &b| {
+                c ^= b;
+                for _ in 0..8 {
+                    c = if c & 0x80 != 0 {
+                        (c << 1) ^ 0x07
+                    } else {
+                        c << 1
+                    };
+                }
+                c
+            });
+            f.push(crc8);
+            for ch_src in [&flac_i0[pos..pos + n], &flac_i1[pos..pos + n]] {
+                f.push(0x02);
+                for &s in ch_src {
+                    f.extend_from_slice(&(s as i16).to_be_bytes());
+                }
+            }
+            let crc16 = f[start..].iter().fold(0u16, |mut c, &b| {
+                c ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    c = if c & 0x8000 != 0 {
+                        (c << 1) ^ 0x8005
+                    } else {
+                        c << 1
+                    };
+                }
+                c
+            });
+            f.extend_from_slice(&crc16.to_be_bytes());
+            pos += n;
+            fn_idx += 1;
+        }
+        f
+    };
+    let raw_flac = make_flac();
+
+    let store = Store::new(None);
+    let qoa_handle = store
+        .get_or_decode(&"qoa_2ch", 2, read(qoa_bytes.clone()))
+        .unwrap();
+    assert_eq!(
+        (
+            qoa_handle.channel_count(),
+            qoa_handle.frames(),
+            qoa_handle.rate()
+        ),
+        (2, frames, 48_000.0)
+    );
+    assert_eq!(qoa_handle.channel(0), Some(&qoa_expected.channels[0][..]));
+    assert_eq!(qoa_handle.channel(1), Some(&qoa_expected.channels[1][..]));
+
+    let flac_handle = store
+        .get_or_decode(&"flac_stereo", 8, read(raw_flac.clone()))
+        .unwrap();
+    assert_eq!(
+        (
+            flac_handle.channel_count(),
+            flac_handle.frames(),
+            flac_handle.rate()
+        ),
+        (2, frames, 48_000.0)
+    );
+    assert_eq!(flac_handle.channel(0), Some(&flac_bytes.channels[0][..]));
+    assert_eq!(flac_handle.channel(1), Some(&flac_bytes.channels[1][..]));
+
+    // Tight byte-limit store refuses oversized QOA & FLAC up front with exact `needed` bytes!
+    let tiny = Store::new(Some(1_000));
+    let want_needed = (frames * 2 * 4) as u64;
+    let qoa_no_room = tiny.get_or_decode(&"qoa", 2, read(qoa_bytes.clone()));
+    assert!(matches!(
+        qoa_no_room,
+        Err(LoadError::NoRoom(NoRoom { needed, free: 1_000 })) if needed == want_needed
+    ));
+    let flac_no_room = tiny.get_or_decode(&"flac", 2, read(raw_flac.clone()));
+    assert!(matches!(
+        flac_no_room,
+        Err(LoadError::NoRoom(NoRoom { needed, free: 1_000 })) if needed == want_needed
+    ));
+    assert_eq!(tiny.stats().bytes_used, 0);
+
+    // Truncated QOA and FLAC are rejected cleanly without leaking reserved bytes.
+    assert!(matches!(
+        store.get_or_decode(&"bad_qoa", 2, read(qoa_bytes[..64].to_vec())),
+        Err(LoadError::Load(FileError::Decode(_)))
+    ));
+    assert!(matches!(
+        store.get_or_decode(&"bad_flac", 2, read(raw_flac[..64].to_vec())),
+        Err(LoadError::Load(FileError::Decode(_)))
+    ));
+}
