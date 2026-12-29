@@ -10,6 +10,13 @@ source = "git+https://github.com/signalsandsorcery/scriptorium-audio-media.git?r
 [[package]]
 name = "scriptorium-codec"
 version = "0.3.0"
+dependencies = [
+ "scriptorium-flac",
+]
+
+[[package]]
+name = "scriptorium-flac"
+version = "0.3.1"
 
 [[package]]
 name = "scriptorium-stream"

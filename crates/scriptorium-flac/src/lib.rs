@@ -250,11 +250,23 @@ impl BitWriter {
         }
     }
 
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.cur = 0;
+        self.bits = 0;
+    }
+
     /// The low `count` bits of `value`, at most 56.
+    #[inline]
     fn write_bits(&mut self, value: u64, count: u8) {
         debug_assert!(count <= 56);
         self.cur = (self.cur << count) | (value & ((1u64 << count) - 1));
         self.bits += count;
+        if self.bits >= 32 {
+            self.bits -= 32;
+            let word = (self.cur >> self.bits) as u32;
+            self.buf.extend_from_slice(&word.to_be_bytes());
+        }
         while self.bits >= 8 {
             self.bits -= 8;
             self.buf.push((self.cur >> self.bits) as u8);
@@ -288,6 +300,12 @@ impl BitWriter {
         }
     }
 
+    fn finish_bytes(&mut self) -> &[u8] {
+        self.align_zero();
+        &self.buf
+    }
+
+    #[allow(dead_code)]
     fn finish(mut self) -> Vec<u8> {
         self.align_zero();
         self.buf
@@ -296,42 +314,86 @@ impl BitWriter {
 
 struct BitReader<'a> {
     data: &'a [u8],
-    /// Bits read, from the start of `data`.
-    at: u64,
+    /// Next unread byte index in `data`.
+    byte_pos: usize,
+    /// Left-aligned reservoir holding `avail` valid unread bits from `data[..byte_pos]`.
+    /// Bits below `64 - avail` are always zero.
+    buf: u64,
+    avail: u32,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8], pos: usize) -> Self {
         Self {
             data,
-            at: pos as u64 * 8,
+            byte_pos: pos.min(data.len()),
+            buf: 0,
+            avail: 0,
         }
     }
 
-    /// The next bits, from the top. At least 57 of them are the stream's; past its end they are 0.
-    fn peek(&self) -> u64 {
-        let pos = usize::try_from(self.at / 8).unwrap_or(usize::MAX);
-        let rest = self.data.get(pos..).unwrap_or_default();
-        let word = match rest.first_chunk::<8>() {
-            Some(bytes) => u64::from_be_bytes(*bytes),
-            None => {
-                let mut bytes = [0; 8];
-                bytes[..rest.len()].copy_from_slice(rest);
-                u64::from_be_bytes(bytes)
+    /// Pulls as many complete bytes as fit in `64 - self.avail` so `byte_pos` stays exact.
+    #[inline]
+    fn refill(&mut self) {
+        let avail_bytes = (64 - self.avail) >> 3;
+        if avail_bytes == 0 {
+            return;
+        }
+        let cur = self.byte_pos;
+        if cur + 8 <= self.data.len() {
+            let raw = u64::from_be_bytes(*self.data[cur..].first_chunk::<8>().unwrap());
+            let keep = avail_bytes << 3;
+            let masked = raw & (!0u64 << (64 - keep));
+            self.buf |= masked >> self.avail;
+            self.byte_pos = cur + avail_bytes as usize;
+            self.avail += keep;
+        } else {
+            let mut n = avail_bytes as usize;
+            while n > 0 && self.byte_pos < self.data.len() {
+                let b = u64::from(self.data[self.byte_pos]);
+                self.buf |= b << (56 - self.avail);
+                self.byte_pos += 1;
+                self.avail += 8;
+                n -= 1;
             }
-        };
-        word << (self.at % 8)
+        }
     }
 
+    #[inline]
+    fn consume_fast(&mut self, count: u32) {
+        debug_assert!(count <= self.avail);
+        self.buf = if count >= 64 { 0 } else { self.buf << count };
+        self.avail -= count;
+    }
+
+    #[allow(dead_code)]
     fn skip(&mut self, count: u32) -> Result<(), FlacError> {
-        self.at += u64::from(count);
-        if self.at > self.data.len() as u64 * 8 {
+        if count <= self.avail {
+            self.consume_fast(count);
+            return Ok(());
+        }
+        let rem = count - self.avail;
+        self.buf = 0;
+        self.avail = 0;
+        let advance_bytes = (rem / 8) as usize;
+        let rem_bits = rem % 8;
+        let needed_bytes = advance_bytes + usize::from(rem_bits > 0);
+        if needed_bytes > self.data.len().saturating_sub(self.byte_pos) {
+            self.byte_pos = self.data.len();
             return Err(FlacError::Truncated);
+        }
+        self.byte_pos += advance_bytes;
+        if rem_bits > 0 {
+            let b = u64::from(self.data[self.byte_pos]);
+            self.byte_pos += 1;
+            self.buf = b << (56 + rem_bits);
+            self.avail = 8 - rem_bits;
         }
         Ok(())
     }
 
-    /// At most 56 bits (one `peek` always holds at least 57).
+    /// At most 56 bits.
+    #[inline]
     fn read_bits(&mut self, count: u8) -> Result<u64, FlacError> {
         if count == 0 {
             return Ok(0);
@@ -339,11 +401,19 @@ impl<'a> BitReader<'a> {
         if count > 56 {
             return Err(FlacError::BadSubframe("bit count exceeds 56"));
         }
-        let out = self.peek() >> (64 - u32::from(count));
-        self.skip(u32::from(count))?;
+        let c = u32::from(count);
+        if self.avail < c {
+            self.refill();
+            if self.avail < c {
+                return Err(FlacError::Truncated);
+            }
+        }
+        let out = self.buf >> (64 - c);
+        self.consume_fast(c);
         Ok(out)
     }
 
+    #[inline]
     fn read_signed(&mut self, bits: u32) -> Result<i64, FlacError> {
         if bits == 0 || bits > 33 {
             return Err(FlacError::BadSubframe("invalid signed bit width"));
@@ -356,14 +426,20 @@ impl<'a> BitReader<'a> {
     fn read_unary(&mut self) -> Result<u32, FlacError> {
         let mut zeros: u32 = 0;
         loop {
-            // 57 bits are sure to be there, or the stream ends in them, which `skip` finds.
-            let run = self.peek().leading_zeros().min(57);
+            if self.avail < 57 {
+                self.refill();
+            }
+            if self.avail == 0 {
+                return Err(FlacError::Truncated);
+            }
+            let run = self.buf.leading_zeros().min(self.avail);
             zeros += run;
-            if run < 57 {
-                self.skip(run + 1)?;
+            if run < self.avail {
+                self.consume_fast(run + 1);
                 return Ok(zeros);
             }
-            self.skip(run)?;
+            self.buf = 0;
+            self.avail = 0;
             if zeros > 1_000_000 {
                 return Err(FlacError::BadSubframe("unary runaway"));
             }
@@ -373,24 +449,33 @@ impl<'a> BitReader<'a> {
     /// A Rice code of parameter `k`, at most 30: the folded residual.
     #[inline]
     fn read_rice(&mut self, k: u8) -> Result<u64, FlacError> {
-        let word = self.peek();
-        let zeros = word.leading_zeros();
-        // Nearly every code is in the bits that are sure to be there.
-        if zeros + 1 + u32::from(k) <= 57 {
-            self.skip(zeros + 1 + u32::from(k))?;
-            let low = (word << (zeros + 1)) >> 1 >> (63 - k);
-            return Ok((u64::from(zeros) << k) | low);
+        if self.avail < 32 {
+            self.refill();
+        }
+        let zeros = self.buf.leading_zeros();
+        let need = zeros + 1 + u32::from(k);
+        if need <= self.avail {
+            let rem = if k == 0 {
+                0
+            } else {
+                (self.buf << (zeros + 1)) >> (64 - u32::from(k))
+            };
+            self.consume_fast(need);
+            return Ok((u64::from(zeros) << k) | rem);
         }
         let high = u64::from(self.read_unary()?);
         Ok((high << k) | self.read_bits(k)?)
     }
 
     fn align_byte(&mut self) {
-        self.at = self.at.next_multiple_of(8);
+        let drop_bits = self.avail & 7;
+        self.buf <<= drop_bits;
+        self.avail -= drop_bits;
     }
 
     fn byte_pos(&self) -> usize {
-        (self.at / 8) as usize
+        debug_assert!(self.avail.is_multiple_of(8));
+        self.byte_pos - (self.avail / 8) as usize
     }
 }
 
@@ -471,10 +556,12 @@ fn fold_residual(r: i32) -> u32 {
     ((r << 1) ^ (r >> 31)) as u32
 }
 
+#[derive(Clone, Copy)]
 struct RicePlan {
     method: u8,
     p_order: u8,
-    ks: Vec<u8>,
+    ks: [u8; 1 << MOST_SPLITS],
+    ks_len: u8,
     total_bits: u64,
 }
 
@@ -584,17 +671,29 @@ fn best_rice_for_residuals(
     let mut best: Option<RicePlan> = None;
     for order in (0..=splits).rev() {
         let parts = 1usize << order;
-        let chosen: Option<Vec<(u8, u64)>> = runs[..parts].iter().map(Run::best).collect();
-        if let Some(chosen) = chosen {
-            let method = u8::from(chosen.iter().any(|(k, _)| *k > 14));
-            let body: u64 = chosen.iter().map(|(_, bits)| bits).sum();
+        let mut ks = [0u8; 1 << MOST_SPLITS];
+        let mut any_high = false;
+        let mut body = 0u64;
+        let mut valid = true;
+        for (i, run) in runs[..parts].iter().enumerate() {
+            let Some((k, bits)) = run.best() else {
+                valid = false;
+                break;
+            };
+            ks[i] = k;
+            any_high |= k > 14;
+            body += bits;
+        }
+        if valid {
+            let method = u8::from(any_high);
             let total_bits = 2 + 4 + parts as u64 * (4 + u64::from(method)) + body;
             // Of two that take the same, the one with fewer partitions.
             if best.as_ref().is_none_or(|b| total_bits <= b.total_bits) {
                 best = Some(RicePlan {
                     method,
                     p_order: order as u8,
-                    ks: chosen.iter().map(|(k, _)| *k).collect(),
+                    ks,
+                    ks_len: parts as u8,
                     total_bits,
                 });
             }
@@ -619,7 +718,7 @@ fn write_rice_residual(
     let parts = 1usize << plan.p_order;
     let part_size = block_size / parts;
     let mut cursor = 0usize;
-    for (p, &k) in plan.ks.iter().enumerate() {
+    for (p, &k) in plan.ks[..usize::from(plan.ks_len)].iter().enumerate() {
         let count = if p == 0 {
             part_size - pred_order
         } else {
@@ -640,7 +739,7 @@ fn write_rice_residual(
 
 struct LpcCandidate {
     order: usize,
-    qcoeffs: Vec<i32>,
+    qcoeffs: [i32; 4],
     precision: u8,
     shift: u8,
     rice: RicePlan,
@@ -710,9 +809,7 @@ fn compute_lpc_candidate(
         }
         err *= 1.0 - k * k;
     }
-    let float_coeffs: Vec<f64> = a[1..=order].to_vec();
-
-    let max_abs = float_coeffs.iter().map(|c| c.abs()).fold(0.0f64, f64::max);
+    let max_abs = a[1..=order].iter().map(|c| c.abs()).fold(0.0f64, f64::max);
     if !max_abs.is_finite() || max_abs == 0.0 {
         return None;
     }
@@ -725,16 +822,16 @@ fn compute_lpc_candidate(
         shift -= 1;
     }
     let scale = (1u64 << shift) as f64;
-    let qcoeffs: Vec<i32> = float_coeffs
-        .iter()
-        .map(|&c| (round_f64(c * scale) as i32).clamp(min_q, max_q))
-        .collect();
+    let mut qcoeffs = [0i32; 4];
+    for i in 0..order {
+        qcoeffs[i] = (round_f64(a[1 + i] * scale) as i32).clamp(min_q, max_q);
+    }
 
     let folded = match order {
-        1 => lpc_residuals::<1>(samples, &qcoeffs, shift),
-        2 => lpc_residuals::<2>(samples, &qcoeffs, shift),
-        3 => lpc_residuals::<3>(samples, &qcoeffs, shift),
-        _ => lpc_residuals::<4>(samples, &qcoeffs, shift),
+        1 => lpc_residuals::<1>(samples, &qcoeffs[..1], shift),
+        2 => lpc_residuals::<2>(samples, &qcoeffs[..2], shift),
+        3 => lpc_residuals::<3>(samples, &qcoeffs[..3], shift),
+        _ => lpc_residuals::<4>(samples, &qcoeffs[..4], shift),
     }?;
     let rice = best_rice_for_residuals(&folded, n, order)?;
     // Subframe header (8) + warmup (order*bps) + precision(4) + shift(5) + coeffs(order*precision) + residual.
@@ -832,7 +929,7 @@ fn write_subframe(bw: &mut BitWriter, samples: &[i32], bps: u8, coding: &Coding)
             }
             bw.write_bits((lpc.precision - 1) as u64, 4);
             bw.write_signed(lpc.shift as i32, 5);
-            for &c in &lpc.qcoeffs {
+            for &c in &lpc.qcoeffs[..lpc.order] {
                 bw.write_signed(c, lpc.precision);
             }
             write_rice_residual(bw, &lpc.folded, samples.len(), lpc.order, &lpc.rice);
@@ -920,8 +1017,7 @@ fn compute_lpc_candidate_64(
         }
         err *= 1.0 - k * k;
     }
-    let float_coeffs: Vec<f64> = a[1..=order].to_vec();
-    let max_abs = float_coeffs.iter().map(|c| c.abs()).fold(0.0f64, f64::max);
+    let max_abs = a[1..=order].iter().map(|c| c.abs()).fold(0.0f64, f64::max);
     if !max_abs.is_finite() || max_abs == 0.0 {
         return None;
     }
@@ -933,16 +1029,16 @@ fn compute_lpc_candidate_64(
         shift -= 1;
     }
     let scale = (1u64 << shift) as f64;
-    let qcoeffs: Vec<i32> = float_coeffs
-        .iter()
-        .map(|&c| (round_f64(c * scale) as i32).clamp(min_q, max_q))
-        .collect();
+    let mut qcoeffs = [0i32; 4];
+    for i in 0..order {
+        qcoeffs[i] = (round_f64(a[1 + i] * scale) as i32).clamp(min_q, max_q);
+    }
 
     let folded = match order {
-        1 => lpc_residuals_64::<1>(samples, &qcoeffs, shift),
-        2 => lpc_residuals_64::<2>(samples, &qcoeffs, shift),
-        3 => lpc_residuals_64::<3>(samples, &qcoeffs, shift),
-        _ => lpc_residuals_64::<4>(samples, &qcoeffs, shift),
+        1 => lpc_residuals_64::<1>(samples, &qcoeffs[..1], shift),
+        2 => lpc_residuals_64::<2>(samples, &qcoeffs[..2], shift),
+        3 => lpc_residuals_64::<3>(samples, &qcoeffs[..3], shift),
+        _ => lpc_residuals_64::<4>(samples, &qcoeffs[..4], shift),
     }?;
     let rice = best_rice_for_residuals(&folded, n, order)?;
     let total_bits = 8u64
@@ -1029,7 +1125,7 @@ fn write_subframe_64(bw: &mut BitWriter, samples: &[i64], bps: u8, coding: &Codi
             }
             bw.write_bits((lpc.precision - 1) as u64, 4);
             bw.write_signed(lpc.shift as i32, 5);
-            for &c in &lpc.qcoeffs {
+            for &c in &lpc.qcoeffs[..lpc.order] {
                 bw.write_signed(c, lpc.precision);
             }
             write_rice_residual(bw, &lpc.folded, samples.len(), lpc.order, &lpc.rice);
@@ -1167,6 +1263,8 @@ pub fn encode_stereo(
     let mut right = Vec::with_capacity(block_size);
     let mut mid = Vec::with_capacity(block_size);
     let mut side = Vec::with_capacity(block_size);
+    let mut payload = BitWriter::new();
+    let mut header = Vec::with_capacity(16);
 
     while sample_pos < total {
         let count = (total - sample_pos).min(block_size);
@@ -1192,7 +1290,7 @@ pub fn encode_stereo(
         };
         let lr = plan(&left, &right, bits_per_sample);
         let ms = plan(&mid, &side, bits_per_sample + 1);
-        let mut payload = BitWriter::new();
+        payload.clear();
         let ch_byte = if ms.2 < lr.2 {
             write_subframe(&mut payload, &mid, bits_per_sample, &ms.0);
             write_subframe(&mut payload, &side, bits_per_sample + 1, &ms.1);
@@ -1202,9 +1300,9 @@ pub fn encode_stereo(
             write_subframe(&mut payload, &right, bits_per_sample, &lr.1);
             0x10u8 // independent stereo (0b0001)
         };
-        let chosen_payload = payload.finish();
+        let chosen_payload = payload.finish_bytes();
 
-        let mut header = Vec::with_capacity(16);
+        header.clear();
         // Sync 0x3FFE, reserved 0, fixed blocking 0 -> 0xFF 0xF8
         header.push(0xFF);
         header.push(0xF8);
@@ -1224,21 +1322,20 @@ pub fn encode_stereo(
         let h_crc = crc8(&header);
         header.push(h_crc);
 
-        let mut frame = Vec::with_capacity(header.len() + chosen_payload.len() + 2);
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&chosen_payload);
-        let f_crc = crc16(&frame);
-        frame.push((f_crc >> 8) as u8);
-        frame.push((f_crc & 0xFF) as u8);
+        let frame_start = frames_bytes.len();
+        frames_bytes.extend_from_slice(&header);
+        frames_bytes.extend_from_slice(chosen_payload);
+        let f_crc = crc16(&frames_bytes[frame_start..]);
+        frames_bytes.push((f_crc >> 8) as u8);
+        frames_bytes.push((f_crc & 0xFF) as u8);
 
-        let flen = frame.len() as u32;
+        let flen = (frames_bytes.len() - frame_start) as u32;
         if flen < min_frame {
             min_frame = flen;
         }
         if flen > max_frame {
             max_frame = flen;
         }
-        frames_bytes.extend_from_slice(&frame);
 
         sample_pos += count;
         frame_idx += 1;
@@ -1811,26 +1908,25 @@ fn decode_rice_residual(
 /// Turns residuals into samples. The first `N` are samples already. `coeffs` begins with that of the sample just before.
 #[inline]
 fn restore<const N: usize>(samples: &mut [i64], coeffs: &[i64; N], shift: u32) {
-    let Some((first, rest)) = samples.split_first_chunk_mut::<N>() else {
+    if samples.len() <= N {
         return;
-    };
-    // The last samples, the newest first.
-    let mut before: [i64; N] = core::array::from_fn(|at| first[N - 1 - at]);
-    for sample in rest {
-        let sum: i64 = (0..N).fold(0i64, |acc, at| {
-            acc.wrapping_add(coeffs[at].wrapping_mul(before[at]))
-        });
-        *sample = sample.wrapping_add(sum >> shift);
-        before.copy_within(..N - 1, 1);
-        before[0] = *sample;
+    }
+    for i in N..samples.len() {
+        let mut sum = 0i64;
+        for k in 0..N {
+            sum = sum.wrapping_add(coeffs[k].wrapping_mul(samples[i - 1 - k]));
+        }
+        samples[i] = samples[i].wrapping_add(sum >> shift);
     }
 }
 
-fn decode_subframe(
+fn decode_subframe_into(
     br: &mut BitReader<'_>,
     block_size: usize,
     bps: u8,
-) -> Result<Vec<i64>, FlacError> {
+    samples: &mut Vec<i64>,
+    coeffs: &mut [i64; 32],
+) -> Result<(), FlacError> {
     let zero_pad = br.read_bits(1)?;
     if zero_pad != 0 {
         return Err(FlacError::BadSubframe("non-zero subframe padding bit"));
@@ -1847,7 +1943,10 @@ fn decode_subframe(
     }
     let eff_bps = u32::from(bps) - wasted;
 
-    let mut samples = Vec::with_capacity(block_size);
+    samples.clear();
+    if samples.capacity() < block_size {
+        samples.reserve(block_size - samples.len());
+    }
     if stype == 0 {
         // CONSTANT
         let v = br.read_signed(eff_bps)?;
@@ -1866,12 +1965,12 @@ fn decode_subframe(
         for _ in 0..order {
             samples.push(br.read_signed(eff_bps)?);
         }
-        decode_rice_residual(br, block_size, &mut samples)?;
+        decode_rice_residual(br, block_size, samples)?;
         match order {
-            1 => restore(&mut samples, &[1], 0),
-            2 => restore(&mut samples, &[2, -1], 0),
-            3 => restore(&mut samples, &[3, -3, 1], 0),
-            4 => restore(&mut samples, &[4, -6, 4, -1], 0),
+            1 => restore(samples, &[1], 0),
+            2 => restore(samples, &[2, -1], 0),
+            3 => restore(samples, &[3, -3, 1], 0),
+            4 => restore(samples, &[4, -6, 4, -1], 0),
             _ => {}
         }
     } else if (32..=63).contains(&stype) {
@@ -1893,22 +1992,37 @@ fn decode_subframe(
             return Err(FlacError::BadSubframe("negative lpc shift unsupported"));
         }
         let shift_u32 = shift as u32;
-        let mut coeffs = Vec::with_capacity(order);
-        for _ in 0..order {
-            coeffs.push(br.read_signed(prec)?);
+        for c in &mut coeffs[..order] {
+            *c = br.read_signed(prec)?;
         }
-        decode_rice_residual(br, block_size, &mut samples)?;
-        // The lengths that encoders use most have a loop of their own, which the compiler unrolls.
-        match *coeffs {
-            [a] => restore(&mut samples, &[a], shift_u32),
-            [a, b] => restore(&mut samples, &[a, b], shift_u32),
-            [a, b, c] => restore(&mut samples, &[a, b, c], shift_u32),
-            [a, b, c, d] => restore(&mut samples, &[a, b, c, d], shift_u32),
-            _ => {
+        decode_rice_residual(br, block_size, samples)?;
+        // Specialize orders 1..=12 (covering standard compression levels 0..=8) so LLVM unrolls without copy_within.
+        match &coeffs[..order] {
+            &[a] => restore(samples, &[a], shift_u32),
+            &[a, b] => restore(samples, &[a, b], shift_u32),
+            &[a, b, c] => restore(samples, &[a, b, c], shift_u32),
+            &[a, b, c, d] => restore(samples, &[a, b, c, d], shift_u32),
+            &[a, b, c, d, e] => restore(samples, &[a, b, c, d, e], shift_u32),
+            &[a, b, c, d, e, f] => restore(samples, &[a, b, c, d, e, f], shift_u32),
+            &[a, b, c, d, e, f, g] => restore(samples, &[a, b, c, d, e, f, g], shift_u32),
+            &[a, b, c, d, e, f, g, h] => restore(samples, &[a, b, c, d, e, f, g, h], shift_u32),
+            &[a, b, c, d, e, f, g, h, i] => {
+                restore(samples, &[a, b, c, d, e, f, g, h, i], shift_u32)
+            }
+            &[a, b, c, d, e, f, g, h, i, j] => {
+                restore(samples, &[a, b, c, d, e, f, g, h, i, j], shift_u32)
+            }
+            &[a, b, c, d, e, f, g, h, i, j, k] => {
+                restore(samples, &[a, b, c, d, e, f, g, h, i, j, k], shift_u32)
+            }
+            &[a, b, c, d, e, f, g, h, i, j, k, l] => {
+                restore(samples, &[a, b, c, d, e, f, g, h, i, j, k, l], shift_u32)
+            }
+            cs => {
                 for i in order..block_size {
                     let before = samples[i - order..i].iter().rev();
                     let sum: i64 = before
-                        .zip(&coeffs)
+                        .zip(cs)
                         .fold(0i64, |acc, (&s, &c)| acc.wrapping_add(c.wrapping_mul(s)));
                     samples[i] = samples[i].wrapping_add(sum >> shift_u32);
                 }
@@ -1919,10 +2033,163 @@ fn decode_subframe(
     }
 
     if wasted > 0 {
-        for s in &mut samples {
+        for s in samples.iter_mut() {
             *s = s.wrapping_shl(wasted);
         }
     }
+    Ok(())
+}
+
+struct DecodeScratch {
+    left: Vec<i64>,
+    right: Vec<i64>,
+    coeffs: [i64; 32],
+}
+
+impl DecodeScratch {
+    fn new() -> Self {
+        Self {
+            left: Vec::new(),
+            right: Vec::new(),
+            coeffs: [0; 32],
+        }
+    }
+}
+
+struct StereoFrameMeta {
+    number: u64,
+    len: u32,
+    byte_len: usize,
+    ch_code: u8,
+}
+
+fn read_stereo_frame_into_scratch(
+    bytes: &[u8],
+    info: &StreamInfo,
+    start: usize,
+    scratch: &mut DecodeScratch,
+) -> Result<StereoFrameMeta, FlacError> {
+    if start + 6 > bytes.len() {
+        return Err(FlacError::Truncated);
+    }
+    if bytes[start] != 0xFF || (bytes[start + 1] & 0xFC) != 0xF8 {
+        return Err(FlacError::BadSync);
+    }
+    let bs_code = (bytes[start + 2] >> 4) & 0x0F;
+    let sr_code = bytes[start + 2] & 0x0F;
+    let ch_code = (bytes[start + 3] >> 4) & 0x0F;
+    let ss_code = (bytes[start + 3] >> 1) & 0x07;
+    if sr_code == 15 || (bytes[start + 3] & 1) != 0 {
+        return Err(FlacError::BadSync);
+    }
+
+    let mut pos = start + 4;
+    let number = decode_utf8_number(bytes, &mut pos)?;
+
+    let block_size: u32 = match bs_code {
+        1 => 192,
+        2..=5 => 576 << (bs_code - 2),
+        6 => {
+            if pos >= bytes.len() {
+                return Err(FlacError::Truncated);
+            }
+            let v = bytes[pos] as u32 + 1;
+            pos += 1;
+            v
+        }
+        7 => {
+            if pos + 2 > bytes.len() {
+                return Err(FlacError::Truncated);
+            }
+            let v = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as u32 + 1;
+            pos += 2;
+            v
+        }
+        8..=15 => 256 << (bs_code - 8),
+        _ => return Err(FlacError::BadSync),
+    };
+
+    if sr_code == 12 {
+        pos += 1;
+    } else if sr_code == 13 || sr_code == 14 {
+        pos += 2;
+    }
+    if pos >= bytes.len() {
+        return Err(FlacError::Truncated);
+    }
+    if crc8(&bytes[start..pos]) != bytes[pos] {
+        return Err(FlacError::BadHeaderCrc);
+    }
+    pos += 1;
+
+    let bps = match ss_code {
+        0 => info.bits_per_sample,
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        7 => 32,
+        _ => return Err(FlacError::UnsupportedFormat("unsupported frame bit depth")),
+    };
+    if !(4..=32).contains(&bps) {
+        return Err(FlacError::UnsupportedFormat("unsupported frame bit depth"));
+    }
+
+    let (more_l, more_r) = match ch_code {
+        0x1 if info.channels == 2 => (0u8, 0u8),
+        0x8 if info.channels == 2 => (0u8, 1u8),
+        0x9 if info.channels == 2 => (1u8, 0u8),
+        0xA if info.channels == 2 => (0u8, 1u8),
+        _ => {
+            return Err(FlacError::UnsupportedFormat(
+                "unsupported channel assignment",
+            ));
+        }
+    };
+
+    let mut br = BitReader::new(bytes, pos);
+    decode_subframe_into(
+        &mut br,
+        block_size as usize,
+        bps + more_l,
+        &mut scratch.left,
+        &mut scratch.coeffs,
+    )?;
+    decode_subframe_into(
+        &mut br,
+        block_size as usize,
+        bps + more_r,
+        &mut scratch.right,
+        &mut scratch.coeffs,
+    )?;
+    br.align_byte();
+    let crc_pos = br.byte_pos();
+    if crc_pos + 2 > bytes.len() {
+        return Err(FlacError::Truncated);
+    }
+    let expected_crc16 = crc16(&bytes[start..crc_pos]);
+    let actual_crc16 = u16::from_be_bytes([bytes[crc_pos], bytes[crc_pos + 1]]);
+    if expected_crc16 != actual_crc16 {
+        return Err(FlacError::BadFrameCrc);
+    }
+
+    Ok(StereoFrameMeta {
+        number,
+        len: block_size,
+        byte_len: crc_pos + 2 - start,
+        ch_code,
+    })
+}
+
+fn decode_subframe(
+    br: &mut BitReader<'_>,
+    block_size: usize,
+    bps: u8,
+) -> Result<Vec<i64>, FlacError> {
+    let mut samples = Vec::new();
+    let mut coeffs = [0i64; 32];
+    decode_subframe_into(br, block_size, bps, &mut samples, &mut coeffs)?;
     Ok(samples)
 }
 
@@ -2173,29 +2440,61 @@ pub fn decode_frame(
 /// Decode an entire FLAC stream into `(StreamInfo, interleaved_stereo_samples)` in a single pass.
 pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> {
     let (info, mut pos) = parse_stream_info(bytes)?;
-    // Grow incrementally from decoded frames instead of preallocating from untrusted
-    // STREAMINFO.total_samples to prevent OOM aborts on corrupted headers.
-    let mut out = Vec::new();
+    if info.channels != 2 {
+        return Err(FlacError::UnsupportedFormat(
+            "unsupported channel assignment",
+        ));
+    }
+    // Pre-size conservatively from STREAMINFO.total_samples so crafted headers cannot OOM.
+    let prealloc_frames = info.total_samples.min(4 * 1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(prealloc_frames.saturating_mul(2));
+    let mut scratch = DecodeScratch::new();
     let mut expected_frame = 0u64;
     let mut actual_samples = 0usize;
 
     while pos < bytes.len() {
-        let (frame_number, frame_samples, byte_len, pcm) =
-            decode_stereo_frame_at(bytes, &info, pos)?;
-        if frame_number != expected_frame {
+        let meta = read_stereo_frame_into_scratch(bytes, &info, pos, &mut scratch)?;
+        if meta.number != expected_frame {
             return Err(FlacError::FrameOutOfOrder {
                 expected: expected_frame,
-                got: frame_number,
+                got: meta.number,
             });
         }
         actual_samples = actual_samples
-            .checked_add(frame_samples as usize)
+            .checked_add(meta.len as usize)
             .ok_or(FlacError::BadSubframe("total sample count overflow"))?;
         actual_samples
             .checked_mul(2)
             .ok_or(FlacError::BadSubframe("output sample count overflow"))?;
-        out.extend_from_slice(&pcm);
-        pos += byte_len;
+        out.reserve(scratch.left.len() * 2);
+        match meta.ch_code {
+            0x8 => {
+                for (&l, &s) in scratch.left.iter().zip(&scratch.right) {
+                    out.push(l as i32);
+                    out.push(l.wrapping_sub(s) as i32);
+                }
+            }
+            0x9 => {
+                for (&s, &r) in scratch.left.iter().zip(&scratch.right) {
+                    out.push(s.wrapping_add(r) as i32);
+                    out.push(r as i32);
+                }
+            }
+            0xA => {
+                for (&m, &side) in scratch.left.iter().zip(&scratch.right) {
+                    let mid = m.wrapping_shl(1) | (side & 1);
+                    out.push((mid.wrapping_add(side) >> 1) as i32);
+                    out.push((mid.wrapping_sub(side) >> 1) as i32);
+                }
+            }
+            _ => {
+                for (&l, &r) in scratch.left.iter().zip(&scratch.right) {
+                    out.push(l as i32);
+                    out.push(r as i32);
+                }
+            }
+        }
+        pos += meta.byte_len;
         expected_frame += 1;
     }
     Ok((info, out))
@@ -2389,26 +2688,53 @@ pub fn decode_stereo_16(bytes: &[u8], max_frames: u64) -> Result<Decoded16, Flac
     if info.bits_per_sample != 16 {
         return Err(FlacError::UnsupportedFormat("expected 16-bit audio"));
     }
-    let mut samples = Vec::new();
+    let prealloc = info.total_samples.min(max_frames).min(4 * 1024 * 1024) as usize;
+    let mut samples = Vec::with_capacity(prealloc.saturating_mul(2));
     let mut frame_starts = Vec::new();
+    let mut scratch = DecodeScratch::new();
     let mut at = audio_offset;
     while at < bytes.len() {
         frame_starts.push((at, samples.len() as u64 / 2));
-        let frame = read_frame(bytes, &info, at)?;
-        let (left, right) = frame.stereo()?;
-        if samples.len() as u64 / 2 + left.len() as u64 > max_frames {
+        let meta = read_stereo_frame_into_scratch(bytes, &info, at, &mut scratch)?;
+        if samples.len() as u64 / 2 + scratch.left.len() as u64 > max_frames {
             return Err(FlacError::LengthMismatch);
         }
-        let mut fits = true;
-        samples.extend(left.iter().zip(right).flat_map(|(&l, &r)| {
-            let both = [l as i16, r as i16];
-            fits &= i32::from(both[0]) == l && i32::from(both[1]) == r;
-            both
-        }));
-        if !fits {
+        samples.reserve(scratch.left.len() * 2);
+        let mut out_of_range = false;
+        let mut push_pair = |l: i64, r: i64| {
+            let l16 = l as i16;
+            let r16 = r as i16;
+            out_of_range |= i64::from(l16) != l || i64::from(r16) != r;
+            samples.push(l16);
+            samples.push(r16);
+        };
+        match meta.ch_code {
+            0x8 => {
+                for (&l, &s) in scratch.left.iter().zip(&scratch.right) {
+                    push_pair(l, l.wrapping_sub(s));
+                }
+            }
+            0x9 => {
+                for (&s, &r) in scratch.left.iter().zip(&scratch.right) {
+                    push_pair(s.wrapping_add(r), r);
+                }
+            }
+            0xA => {
+                for (&m, &side) in scratch.left.iter().zip(&scratch.right) {
+                    let mid = m.wrapping_shl(1) | (side & 1);
+                    push_pair(mid.wrapping_add(side) >> 1, mid.wrapping_sub(side) >> 1);
+                }
+            }
+            _ => {
+                for (&l, &r) in scratch.left.iter().zip(&scratch.right) {
+                    push_pair(l, r);
+                }
+            }
+        }
+        if out_of_range {
             return Err(FlacError::SampleRange);
         }
-        at += frame.byte_len;
+        at += meta.byte_len;
     }
     Ok(Decoded16 {
         info,
