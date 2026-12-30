@@ -283,6 +283,16 @@ the system's cache.
 
 In the sample store, cloning and dropping a handle takes 12 ns, and getting a stored sound and dropping it 50 to 110 ns.
 
+**FLAC speed** (`scriptorium-flac`, `#![forbid(unsafe_code)]`, 10 s 48 kHz stereo test signal, 4,096-frame blocks, Apple M4, macOS, `rustc 1.100.1`, `opt-level = 3`, `lto = "thin"`), compared against **Xiph `libFLAC`**:
+
+| Operation | `scriptorium-flac` | Xiph `libFLAC` | Notes |
+|---|---:|---:|---|
+| Decode 16-bit L8 | **4.98 ms** (`2,006× RT`, `367 MB/s`) | `5.02 ms` (`1,992× RT`) | **Parity** in safe Rust (0-LSB exact) |
+| Decode 16-bit L5 | `5.09 ms` (`1,963× RT`) | `4.82 ms` (`2,074× RT`) | 0-LSB exact |
+| Decode 24-bit L5 | `5.60 ms` (`1,785× RT`, `490 MB/s`) | `4.87 ms` (`2,053× RT`) | 0-LSB exact |
+| Encode 16-bit | `24.41 ms` (`410× RT`) | `10.89 ms` (`918× RT`, `-5`) | Byte-deterministic safe Rust; no SIMD encoder yet |
+| Encode 24-bit | `27.74 ms` (`361× RT`) | `12.96 ms` (`772× RT`, `-5`) | Byte-deterministic safe Rust; no SIMD encoder yet |
+
 ## The Signals & Sorcery components
 
 Signals & Sorcery is a platform for creating and playing interactive music
