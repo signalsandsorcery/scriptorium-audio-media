@@ -414,6 +414,11 @@ pub fn decode_qoa(bytes: &[u8]) -> Result<DecodedQoa, QoaError> {
         if pos + frame_size > bytes.len() || frame_size < 8 + num_ch * 16 {
             return Err(QoaError::Truncated);
         }
+        let slices = frame_samples.div_ceil(QOA_SLICE_LEN);
+        // As [`decode_frame`] has it: sound that the size says is there and the count leaves out is damage.
+        if frame_samples == 0 || frame_size != 8 + num_ch * (16 + slices * 8) {
+            return Err(QoaError::InvalidFrame);
+        }
 
         let mut p = pos + 8;
         for l in &mut lms[..num_ch] {
@@ -427,7 +432,6 @@ pub fn decode_qoa(bytes: &[u8]) -> Result<DecodedQoa, QoaError> {
             }
         }
 
-        let slices = frame_samples.div_ceil(QOA_SLICE_LEN);
         for slice_idx in 0..slices {
             let slice_len = (frame_samples - slice_idx * QOA_SLICE_LEN).min(QOA_SLICE_LEN);
             for (c, out_ch) in channels.iter_mut().enumerate() {

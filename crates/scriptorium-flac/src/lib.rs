@@ -2280,6 +2280,9 @@ fn read_stereo_frame_into_scratch(
     if !(4..=32).contains(&bps) {
         return Err(FlacError::UnsupportedFormat("unsupported frame bit depth"));
     }
+    if bps != info.bits_per_sample {
+        return Err(FlacError::UnsupportedFormat("the depth changes"));
+    }
 
     let (more_l, more_r) = match ch_code {
         0x1 if info.channels == 2 => (0u8, 0u8),
@@ -2401,6 +2404,12 @@ fn decode_stereo_frame_at(
 ) -> Result<(u64, u32, usize, Vec<i32>), FlacError> {
     let frame = read_frame(bytes, info, start)?;
     let (left, right) = frame.stereo()?;
+    if frame.bits_per_sample != info.bits_per_sample {
+        return Err(FlacError::UnsupportedFormat("the depth changes"));
+    }
+    if frame.out_of_range {
+        return Err(FlacError::SampleRange);
+    }
     let interleaved = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
     Ok((frame.number, frame.len, frame.byte_len, interleaved))
 }
@@ -2594,6 +2603,7 @@ pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> 
     let prealloc_frames = info.total_samples.min(4 * 1024 * 1024) as usize;
     let mut out = Vec::with_capacity(prealloc_frames.saturating_mul(2));
     let mut scratch = DecodeScratch::new();
+    let half = 1i64 << (info.bits_per_sample - 1);
     let mut expected_frame = 0u64;
     let mut actual_samples = 0usize;
 
@@ -2611,33 +2621,24 @@ pub fn decode_stereo(bytes: &[u8]) -> Result<(StreamInfo, Vec<i32>), FlacError> 
         actual_samples
             .checked_mul(2)
             .ok_or(FlacError::BadSubframe("output sample count overflow"))?;
-        out.reserve(scratch.left.len() * 2);
+        // Half the depth's range higher, a sample of that depth has no bit above it.
+        let mut bits = 0u64;
+        let mut pair = |l: i64, r: i64| {
+            bits |= (l.wrapping_add(half) | r.wrapping_add(half)) as u64;
+            [l as i32, r as i32]
+        };
+        let coded = scratch.left.iter().zip(&scratch.right);
         match meta.ch_code {
-            0x8 => {
-                for (&l, &s) in scratch.left.iter().zip(&scratch.right) {
-                    out.push(l as i32);
-                    out.push(l.wrapping_sub(s) as i32);
-                }
-            }
-            0x9 => {
-                for (&s, &r) in scratch.left.iter().zip(&scratch.right) {
-                    out.push(s.wrapping_add(r) as i32);
-                    out.push(r as i32);
-                }
-            }
-            0xA => {
-                for (&m, &side) in scratch.left.iter().zip(&scratch.right) {
-                    let mid = m.wrapping_shl(1) | (side & 1);
-                    out.push((mid.wrapping_add(side) >> 1) as i32);
-                    out.push((mid.wrapping_sub(side) >> 1) as i32);
-                }
-            }
-            _ => {
-                for (&l, &r) in scratch.left.iter().zip(&scratch.right) {
-                    out.push(l as i32);
-                    out.push(r as i32);
-                }
-            }
+            0x8 => out.extend(coded.flat_map(|(&l, &s)| pair(l, l.wrapping_sub(s)))),
+            0x9 => out.extend(coded.flat_map(|(&s, &r)| pair(s.wrapping_add(r), r))),
+            0xA => out.extend(coded.flat_map(|(&m, &side)| {
+                let mid = m.wrapping_shl(1) | (side & 1);
+                pair(mid.wrapping_add(side) >> 1, mid.wrapping_sub(side) >> 1)
+            })),
+            _ => out.extend(coded.flat_map(|(&l, &r)| pair(l, r))),
+        }
+        if bits >> info.bits_per_sample != 0 {
+            return Err(FlacError::SampleRange);
         }
         pos += meta.byte_len;
         expected_frame += 1;

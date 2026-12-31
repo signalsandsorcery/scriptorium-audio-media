@@ -14,6 +14,11 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ### Fixed
 
+- `scriptorium-flac`: `decode_stereo`, `index_flac` and `decode_frame` refuse a stream made by hand whose samples are outside its
+  depth (`SampleRange`) or whose depth changes, as `Reader` does. They gave such samples out, up to thousands of times too
+  loud. `decode_stereo` is no slower.
+- `scriptorium-codec`: `decode_qoa` refuses a damaged frame whose size and number of samples do not fit, as `decode_frame` does. It
+  read it with sound missing, so the same file played from memory and was refused as a stream.
 - `scriptorium-record`: on Windows, a take whose log another program had locked for a moment, as a virus scanner can, was
   finished without it, and its gaps were lost for good. `recover` now says `Found::InUse`, as it does for a file that it
   cannot open, and the next call finishes the take. A `StorageFile::read_at` of your own says so with `WouldBlock`.
