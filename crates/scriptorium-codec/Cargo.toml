@@ -7,10 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/scriptorium-codec"
 publish.workspace = true
 readme = "../../README.md"
 categories = ["multimedia::audio"]
-keywords = ["audio", "wav", "rf64", "aiff"]
+keywords = ["signals-and-sorcery", "audio", "wav", "rf64", "aiff"]
 
 [features]
 default = ["std"]
