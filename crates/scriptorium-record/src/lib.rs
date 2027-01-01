@@ -14,6 +14,11 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(feature = "fs"), forbid(unsafe_code))]
 
+/// Compiles the README's example.
+#[cfg(all(doctest, feature = "fs"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod finish;
 mod log;
 mod mutant;

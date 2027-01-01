@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords = ["audio", "recording", "wav", "crash-safe"]
+categories = ["multimedia::audio"]
 publish = false
 description = "A crash-safe audio recorder: what you played is on the disk."
 

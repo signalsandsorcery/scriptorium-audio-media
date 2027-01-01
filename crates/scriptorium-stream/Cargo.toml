@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords = ["audio", "streaming", "disk", "playback", "real-time"]
+categories = ["multimedia::audio"]
 publish = false
 description = "Plays long audio files from disk or network without waiting on the audio thread"
 

@@ -81,6 +81,10 @@ use sync::Arc;
 #[doc = include_str!("../../../README.md")]
 struct Readme;
 
+#[cfg(all(doctest, feature = "fs"))]
+#[doc = include_str!("../README.md")]
+struct OwnReadme;
+
 /// Settings for [`stream`].
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
