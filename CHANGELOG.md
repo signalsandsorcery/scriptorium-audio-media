@@ -28,7 +28,7 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 
 ### Changed
 
-- `scriptorium-flac` decodes and encodes faster. The bytes it writes are the same.
+- `scriptorium-flac` decodes faster, and encodes faster on Apple silicon (and on x86_64 when compiled with AVX2). The bytes it writes are the same.
 - `scriptorium-stream` and `scriptorium-record` take sample rates from 1 Hz to 1,536 kHz. It was 1 to 768 kHz.
 
 ### Fixed
