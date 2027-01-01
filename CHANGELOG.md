@@ -11,6 +11,25 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
   against what its header says, before it asks for memory. What it does not take has a type, `Refused`, and a sentence.
 - `scriptorium-record`: the feature `sim`, off by default. Its module `sim` has the simulated disk of this crate's own
   tests: an app can stop it at any operation, pull the plug, and see what its recovery finds.
+- **`no_std`.** `scriptorium-codec`, `scriptorium-flac`, `scriptorium-midi` and `scriptorium-cache` need only `core` and `alloc`
+  without their default feature `std`.
+- `scriptorium-flac`: `encode_pcm` writes other depths and channel counts than `encode_stereo`, which writes 16 and 24 bits in
+  stereo. 32-bit files are read.
+- `scriptorium-flac`: a seek table is read, and written by `encode_pcm_with_seektable`. `Reader::seek_to_anchor` goes near a
+  sample with it, and `decode_frame_at` reads one frame.
+- `scriptorium-codec`: `decode_any_bytes` finds out whether a file is WAV, AIFF, FLAC or QOA, and decodes it.
+- `scriptorium-codec`: reads G.711 (A-law and mu-law), and more kinds of AIFF-C. `encode_wav` and `WavStream` write 32-bit
+  integers, 64-bit float and, if you ask for it, dither.
+- `scriptorium-codec`: `parse_metadata` reads loops, the root key, cue points and broadcast information.
+- `scriptorium-midi`: `read_full` also reads type 2 files, and keeps markers, lyrics, key signatures, SysEx and other events that
+  `read` leaves out.
+- `scriptorium-stream`: `FlacFrames`, `QoaFrames` and `AnyFrames` play FLAC and QOA files from a disk too. Its new feature
+  `flac` is on by default.
+
+### Changed
+
+- `scriptorium-flac` decodes and encodes faster. The bytes it writes are the same.
+- `scriptorium-stream` and `scriptorium-record` take sample rates from 1 Hz to 1,536 kHz. It was 1 to 768 kHz.
 
 ### Fixed
 
@@ -25,6 +44,7 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
 - `scriptorium-record`: `Status::safe_frames` counts what a power cut cannot take any more. Before, it was one flush ahead of
   that: the sound was on the disk, but not yet the header that claims it, so a recovered take could be 0.4 s shorter than
   what had been called safe. A program that was only killed lost nothing.
+- `scriptorium-codec`: very loud sound could overflow the QOA encoder's arithmetic, and then decoded to something else.
 
 ## 0.3.1 (2026-12-25), `scriptorium-flac` alone
 
